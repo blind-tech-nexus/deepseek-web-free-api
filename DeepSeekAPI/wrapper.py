@@ -20,31 +20,65 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 '''
 
 from .DeepSeekChat import DeepSeekChat
+from .DeepSeekChat.main import (
+    MODEL_TYPE_DEFAULT,
+    MODEL_TYPE_EXPERT,
+    normalize_model_type,
+    normalize_reasoning_effort,
+    resolve_model_config,
+)
 from enum import Enum
 import subprocess
 import sys
-import io
+
+
 class IOMethods(Enum):
-    PRINT=1
-    RETURN=2
-    STREAMDOWN=3
-def DeepSeekChatExample(DS_SESSION_ID,AUTHORIZATION_TOKEN,message,mode,thinking_enabled=False,search_enabled=False,model_type="default"):
-    if mode==IOMethods.STREAMDOWN:
-        proc=subprocess.Popen(
-            [
-                sys.executable,
-                '-c',
-                f"from DeepSeekAPI import DeepSeekChat; DeepSeekChat({repr(DS_SESSION_ID)},{repr(AUTHORIZATION_TOKEN)}).send_message({repr(message)},True,{thinking_enabled},{search_enabled},{repr(model_type)})"
-            ],
-            stdout=subprocess.PIPE,
-            text=False
+    PRINT = 1
+    RETURN = 2
+    STREAMDOWN = 3
+
+
+def DeepSeekChatExample(DS_SESSION_ID, AUTHORIZATION_TOKEN, message, mode,
+                        thinking_enabled=False, search_enabled=False,
+                        model_type=MODEL_TYPE_DEFAULT, reasoning_effort=None):
+    '''Convenience entry point used by the CLI script.
+
+    PRINT streams straight to the terminal from inside `send_message`, so the
+    caller must not wrap this call in `print()`.
+    '''
+    if mode == IOMethods.STREAMDOWN:
+        code = (
+            "from DeepSeekAPI import DeepSeekChat; "
+            "DeepSeekChat({sid!r},{token!r}).send_message("
+            "{msg!r}, True, thinking_enabled={think!r}, search_enabled={search!r}, "
+            "model_type={model!r}, reasoning_effort={effort!r})"
+        ).format(
+            sid=DS_SESSION_ID,
+            token=AUTHORIZATION_TOKEN,
+            msg=message,
+            think=thinking_enabled,
+            search=search_enabled,
+            model=model_type,
+            effort=reasoning_effort,
         )
-        from .streamdown import init,emit
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            text=False,
+        )
+        from .streamdown import init, emit
         init()
         emit(proc.stdout)
         return
-    else:
-        ret=DeepSeekChat(DS_SESSION_ID,AUTHORIZATION_TOKEN).send_message(message,mode==IOMethods.PRINT,thinking_enabled,search_enabled,model_type)
-        if mode==IOMethods.PRINT:
-            return
-        return ret
+
+    ret = DeepSeekChat(DS_SESSION_ID, AUTHORIZATION_TOKEN).send_message(
+        message,
+        printing=(mode == IOMethods.PRINT),
+        thinking_enabled=thinking_enabled,
+        search_enabled=search_enabled,
+        model_type=model_type,
+        reasoning_effort=reasoning_effort,
+    )
+    if mode == IOMethods.PRINT:
+        return
+    return ret

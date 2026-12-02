@@ -19,6 +19,23 @@ You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 '''
 
-from .wrapper import DeepSeekChat,DeepSeekChatExample
+from .wrapper import DeepSeekChat, DeepSeekChatExample
 from .wrapper import IOMethods as DeepSeekChatIOMethods
-__all__=["DeepSeekChat","DeepSeekChatExample","DeepSeekChatIOMethods"]
+from .wrapper import (
+    MODEL_TYPE_DEFAULT,
+    MODEL_TYPE_EXPERT,
+    normalize_model_type,
+    normalize_reasoning_effort,
+    resolve_model_config,
+)
+
+__all__ = [
+    "DeepSeekChat",
+    "DeepSeekChatExample",
+    "DeepSeekChatIOMethods",
+    "MODEL_TYPE_DEFAULT",
+    "MODEL_TYPE_EXPERT",
+    "normalize_model_type",
+    "normalize_reasoning_effort",
+    "resolve_model_config",
+]

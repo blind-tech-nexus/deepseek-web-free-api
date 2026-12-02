@@ -20,8 +20,20 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 '''
 
 from DeepSeekAPI import *
+
 if __name__ == "__main__":
     with open("tokens") as f:
-        DS_SESSION_ID,AUTHORIZATION_TOKEN = f.read().strip().split('\n')
-        
-    DeepSeekChatExample(DS_SESSION_ID, AUTHORIZATION_TOKEN, input('Your message: '), DeepSeekChatIOMethods.STREAMDOWN, True, True)
+        DS_SESSION_ID, AUTHORIZATION_TOKEN = f.read().strip().split('\n')
+
+    # PRINT mode streams every chunk to the terminal from inside
+    # DeepSeekChat.send_message, so the result must not be printed again here.
+    DeepSeekChatExample(
+        DS_SESSION_ID,
+        AUTHORIZATION_TOKEN,
+        input('Your message: '),
+        DeepSeekChatIOMethods.PRINT,
+        thinking_enabled=True,
+        search_enabled=False,
+        model_type="deepseek-flash",
+        reasoning_effort="high",
+    )

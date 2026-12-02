@@ -460,10 +460,10 @@
     <div>
       <label class="field-label" for="modelSelect">模型</label>
       <select id="modelSelect">
-        <option value="deepseek-v3">deepseek-v3</option>
-        <option value="deepseek-r1">deepseek-r1（思考模式）</option>
-        <option value="deepseek-v4">deepseek-v4（专家）</option>
-        <option value="deepseek-r4">deepseek-r4（专家思考）</option>
+        <option value="deepseek-flash">deepseek-flash（V4.1 Flash）</option>
+        <option value="deepseek-flash-think">deepseek-flash-think（V4.1 Flash 思考模式）</option>
+        <option value="deepseek-v4-pro">deepseek-v4-pro（专家）</option>
+        <option value="deepseek-v4-pro-think">deepseek-v4-pro-think（专家思考）</option>
       </select>
     </div>
 
@@ -579,7 +579,7 @@
       const s = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
       sessionIdEl.value  = s.sessionId  || '';
       authTokenEl.value  = s.authToken  || '';
-      modelSelect.value  = s.model      || 'deepseek-v3';
+      modelSelect.value  = s.model      || 'deepseek-flash';
       searchToggle.checked = s.search   || false;
       updateStatus();
     } catch {}
@@ -600,7 +600,7 @@
     localStorage.removeItem(STORAGE_KEY);
     sessionIdEl.value = '';
     authTokenEl.value = '';
-    modelSelect.value = 'deepseek-v3';
+    modelSelect.value = 'deepseek-flash';
     searchToggle.checked = false;
     updateStatus();
     showToast('设置已重置', false);
@@ -738,7 +738,7 @@
     try {
       const authHeader = `Bearer ${settings.sessionId}:${settings.authToken}`;
       const body = JSON.stringify({
-        model: settings.model || 'deepseek-v3',
+        model: settings.model || 'deepseek-flash',
         messages: sessionHistory,
         stream: true,
         search_enabled: settings.search || false,
