@@ -20,6 +20,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 '''
 
 import json
+import time
 from traceback import format_exc as backtrace
 
 import requests
@@ -33,6 +34,18 @@ BASE_URL = "https://chat.deepseek.com"
 SESSION_CREATE_PATH = "/api/v0/chat_session/create"
 POW_CHALLENGE_PATH = "/api/v0/chat/create_pow_challenge"
 COMPLETION_PATH = "/api/v0/chat/completion"
+FILE_UPLOAD_PATH = "/api/v0/file/upload_file"
+FILE_FETCH_PATH = "/api/v0/file/fetch_files"
+
+# File parsing states reported by `/file/fetch_files`.
+FILE_PENDING_STATUSES = frozenset({"PENDING", "PARSING", "PROCESSING", "UPLOADING"})
+FILE_SUCCESS_STATUSES = frozenset({"SUCCESS", "SUCCEEDED", "FINISHED", "COMPLETED"})
+FILE_FAILURE_STATUSES = frozenset(
+    {
+        "FAILED", "ERROR", "CONTENT_FILTER", "CONTENT_TOO_LONG", "CANCELLED",
+        "CONTENT_EMPTY", "_CUSTOM_SYSTEM_ERROR_FAIL", "_CUSTOM_FROM_SHARE",
+    }
+)
 
 # The web app's mode pill, sent as `model_type` in the completion body.
 #   "default" -> DeepSeek V4.1 Flash (Instant / fast model)
@@ -629,8 +642,8 @@ class DeepSeekChat:
             self.last_error = error or f"No chat_session id in response: {repr(result)[:500]}"
         return False
 
-    def create_pow_challenge(self):
-        data = {"target_path": COMPLETION_PATH}
+    def create_pow_challenge(self, target_path=COMPLETION_PATH):
+        data = {"target_path": target_path}
         result = self._post_json(POW_CHALLENGE_PATH, data, self._session_headers())
         if result is None:
             return None
@@ -652,7 +665,7 @@ class DeepSeekChat:
         if not isinstance(challenge, dict):
             self.last_error = "PoW challenge missing from server response."
             return None
-        challenge.setdefault("target_path", COMPLETION_PATH)
+        challenge.setdefault("target_path", target_path)
         return challenge
 
     def solve_pow_challenge(self, challenge_data):
@@ -677,12 +690,162 @@ class DeepSeekChat:
             self.last_error = backtrace()
             return False, ""
 
+    # -- attachments ------------------------------------------------------- #
+
+    def upload_file(self, file_bytes, filename, mime_type=None, timeout=None):
+        '''Upload an image or document to the web file endpoint.
+
+        Returns `{"ok": True, "file_id": str, "file": dict}` or
+        `{"ok": False, "error": str}`. The returned id is what the completion
+        endpoint expects in `ref_file_ids`.
+        '''
+        if not isinstance(file_bytes, (bytes, bytearray)) or not file_bytes:
+            return {"ok": False, "error": "Empty file payload."}
+
+        challenge_data = self.create_pow_challenge(FILE_UPLOAD_PATH)
+        if not challenge_data:
+            return {
+                "ok": False,
+                "error": f"Can't create upload PoW challenge. {self.last_error or ''}".strip(),
+            }
+        solved, pow_response = self.solve_pow_challenge(challenge_data)
+        if not solved:
+            return {"ok": False, "error": "Can't solve upload PoW challenge."}
+
+        # `requests` owns the multipart Content-Type; sending the JSON one or a
+        # stale PoW header corrupts the upload.
+        headers = {
+            key: value
+            for key, value in self._session_headers().items()
+            if key.lower() not in ("content-type", "x-ds-pow-response")
+        }
+        headers["x-ds-pow-response"] = pow_response
+        headers["accept"] = "*/*"
+
+        files = {
+            "file": (
+                filename or "upload.bin",
+                bytes(file_bytes),
+                mime_type or "application/octet-stream",
+            )
+        }
+        try:
+            response = self.session.post(
+                f"{self.base_url}{FILE_UPLOAD_PATH}",
+                headers=headers,
+                files=files,
+                timeout=timeout or max(self.timeout, 180),
+            )
+        except requests.RequestException as exc:
+            self.last_error = str(exc)
+            return {"ok": False, "error": f"Upload failed: {exc}"}
+
+        if response.status_code != 200:
+            self.last_error = f"HTTP {response.status_code}: " + str(
+                getattr(response, "text", "")
+            )[:500]
+            return {"ok": False, "error": self.last_error}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"ok": False, "error": "Server returned a non-JSON upload response."}
+
+        ok, biz_data, error = unwrap_envelope(payload)
+        if not ok or not isinstance(biz_data, dict):
+            return {"ok": False, "error": error or "Unexpected upload response."}
+        file_id = biz_data.get("id") or biz_data.get("file_id")
+        if not _valid_id(file_id):
+            return {"ok": False, "error": "No file id in the upload response."}
+        self.last_error = None
+        return {"ok": True, "file_id": str(file_id), "file": biz_data}
+
+    def fetch_files(self, file_ids):
+        '''Return the parse state of previously uploaded files.'''
+        ids = [str(item) for item in (file_ids or []) if item]
+        if not ids:
+            return {"ok": True, "files": []}
+        try:
+            response = self.session.get(
+                f"{self.base_url}{FILE_FETCH_PATH}",
+                headers=self._session_headers(),
+                params={"file_ids": ",".join(ids)},
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            return {"ok": False, "error": str(exc)}
+        if response.status_code != 200:
+            return {
+                "ok": False,
+                "error": f"HTTP {response.status_code}: " + str(getattr(response, "text", ""))[:500],
+            }
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"ok": False, "error": "Server returned a non-JSON file response."}
+        ok, biz_data, error = unwrap_envelope(payload)
+        if not ok:
+            return {"ok": False, "error": error}
+        files = deep_get(biz_data, "files", default=None)
+        if files is None and isinstance(biz_data, dict):
+            files = []
+        return {"ok": True, "files": files or []}
+
+    def wait_for_files(self, file_ids, timeout=180.0, interval=1.0):
+        '''Poll `fetch_files` until every id is parsed or the timeout expires.
+
+        Returns `{"ok": True, "files": [...]}` on success, or
+        `{"ok": False, "error": str, "files": [...]}` on a parse failure.
+        '''
+        ids = [str(item) for item in (file_ids or []) if item]
+        if not ids:
+            return {"ok": True, "files": []}
+
+        deadline = time.time() + max(1.0, float(timeout))
+        last = []
+        while True:
+            fetched = self.fetch_files(ids)
+            if not fetched.get("ok"):
+                return {"ok": False, "error": fetched.get("error"), "files": last}
+            last = fetched.get("files") or []
+            states = {}
+            for entry in last:
+                if isinstance(entry, dict):
+                    states[str(entry.get("id") or "")] = str(entry.get("status") or "").upper()
+            pending = [
+                file_id
+                for file_id in ids
+                if states.get(file_id) not in FILE_SUCCESS_STATUSES
+                and states.get(file_id) not in FILE_FAILURE_STATUSES
+            ]
+            failed = {
+                file_id: states.get(file_id)
+                for file_id in ids
+                if states.get(file_id) in FILE_FAILURE_STATUSES
+            }
+            if failed:
+                detail = ", ".join(f"{key}={value}" for key, value in failed.items())
+                return {
+                    "ok": False,
+                    "error": f"DeepSeek could not parse file(s): {detail}",
+                    "files": last,
+                }
+            if not pending:
+                return {"ok": True, "files": last}
+            if time.time() >= deadline:
+                return {
+                    "ok": False,
+                    "error": "Timed out waiting for DeepSeek to parse file(s): "
+                    + ", ".join(pending),
+                    "files": last,
+                }
+            time.sleep(max(0.1, float(interval)))
+
     # -- payload ----------------------------------------------------------- #
 
     def build_completion_payload(self, prompt, model_type=MODEL_TYPE_DEFAULT,
                                  thinking_enabled=False, search_enabled=False,
                                  reasoning_effort=None, parent_message_id=None,
-                                 extra_payload=None):
+                                 extra_payload=None, ref_file_ids=None):
         '''Build the `/chat/completion` body.
 
         Core reverse-engineered fields are always present. The newer V4.x
@@ -696,7 +859,7 @@ class DeepSeekChat:
             ),
             "model_type": model_type,
             "prompt": prompt,
-            "ref_file_ids": [],
+            "ref_file_ids": list(ref_file_ids or []),
             "thinking_enabled": bool(thinking_enabled),
             "search_enabled": bool(search_enabled),
             "action": None,
@@ -722,7 +885,8 @@ class DeepSeekChat:
 
     def send_message(self, message, printing=None, thinking_enabled=False,
                      search_enabled=False, model_type=MODEL_TYPE_DEFAULT,
-                     reasoning_effort=None, on_event=None, extra_payload=None):
+                     reasoning_effort=None, on_event=None, extra_payload=None,
+                     ref_file_ids=None):
         '''Send one prompt and stream the answer.
 
         `printing`
@@ -763,6 +927,7 @@ class DeepSeekChat:
             search_enabled=search_enabled,
             reasoning_effort=reasoning_effort,
             extra_payload=extra_payload,
+            ref_file_ids=ref_file_ids,
         )
 
         def print_event(kind, data):
@@ -862,6 +1027,7 @@ class DeepSeekChat:
                 "token_usage": stream.token_usage,
                 "chat_session_id": self.chat_session_id,
                 "parent_message_id": self.parent_message_id,
+                "ref_file_ids": list(ref_file_ids or []),
             }
             if reasoning_effort:
                 result["reasoning_effort"] = normalize_reasoning_effort(reasoning_effort)
