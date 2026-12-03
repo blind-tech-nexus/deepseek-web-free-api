@@ -52,7 +52,53 @@ from DeepSeekAPI.attachments import (
 )
 import openai_compat as oc
 
-app = Flask(__name__)
+
+class ASGIApp:
+    '''ASGI front-end for the WSGI Flask application.
+
+    Flask is WSGI, so `uvicorn server:app` used to fail at request time with
+    ``TypeError: Flask.__call__() missing 1 required positional argument:
+    'start_response'``. Uvicorn also sniffs a *synchronous* ``__call__`` as
+    ASGI2 and calls it with ``scope`` only, so this front-end is deliberately a
+    coroutine function and bridges each HTTP request to Flask through asgiref
+    (which also streams SSE bodies chunk by chunk).
+
+    The plain WSGI application stays available as ``server:flask_app`` for
+    gunicorn/waitress, and ``python server.py`` runs it directly.
+    '''
+
+    def __init__(self, wsgi_application):
+        self.wsgi_application = wsgi_application
+        self._bridge = None
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "lifespan":
+            await self._lifespan(receive, send)
+            return
+        if self._bridge is None:
+            try:
+                from asgiref.wsgi import WsgiToAsgi
+            except ImportError as exc:  # pragma: no cover - dependency guard
+                raise RuntimeError(
+                    "ASGI support requires the 'asgiref' package "
+                    "(pip install asgiref). Alternatively run the WSGI server "
+                    "with 'python server.py' or 'gunicorn server:flask_app'."
+                ) from exc
+            self._bridge = WsgiToAsgi(self.wsgi_application)
+        await self._bridge(scope, receive, send)
+
+    @staticmethod
+    async def _lifespan(receive, send):
+        while True:
+            message = await receive()
+            if message["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            elif message["type"] == "lifespan.shutdown":
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+
+
+flask_app = Flask(__name__)
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -66,8 +112,8 @@ MAX_FILE_BYTES = int(os.environ.get("DEEPSEEK_MAX_FILE_BYTES", str(MAX_DOCUMENT_
 MAX_BODY_BYTES = int(os.environ.get("DEEPSEEK_MAX_BODY_BYTES", str(160 * 1024 * 1024)))
 MAX_STORED_RESPONSES = int(os.environ.get("DEEPSEEK_MAX_STORED_RESPONSES", "256"))
 
-app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
-app.config["JSON_SORT_KEYS"] = False
+flask_app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
+flask_app.config["JSON_SORT_KEYS"] = False
 
 FILES = FileRegistry(max_files=int(os.environ.get("DEEPSEEK_MAX_FILES", "256")))
 
@@ -536,7 +582,7 @@ def _chat_stream(options, chat, prompt, ref_ids, flags):
     return Response(stream_with_context(generate()), headers=sse_headers())
 
 
-@app.route("/v1/chat/completions", methods=["POST"])
+@flask_app.route("/v1/chat/completions", methods=["POST"])
 def chat_completions():
     options = oc.parse_chat_request(request_json())
     credentials = request_credentials()
@@ -811,7 +857,7 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
     return Response(stream_with_context(generate()), headers=sse_headers())
 
 
-@app.route("/v1/responses", methods=["POST"])
+@flask_app.route("/v1/responses", methods=["POST"])
 def responses_create():
     options = oc.parse_responses_request(request_json())
 
@@ -860,7 +906,7 @@ def responses_create():
     return jsonify(body)
 
 
-@app.route("/v1/responses/<response_id>", methods=["GET"])
+@flask_app.route("/v1/responses/<response_id>", methods=["GET"])
 def responses_get(response_id):
     record = load_response(response_id)
     if record is None:
@@ -885,7 +931,7 @@ def _anthropic_stop_reason(calls):
     return "tool_use" if calls else "end_turn"
 
 
-@app.route("/v1/messages/count_tokens", methods=["POST"])
+@flask_app.route("/v1/messages/count_tokens", methods=["POST"])
 def anthropic_count_tokens():
     options = oc.parse_anthropic_request(request_json())
     built = oc.build_prompt(
@@ -898,8 +944,8 @@ def anthropic_count_tokens():
     return jsonify({"input_tokens": oc.estimate_tokens(built["prompt"])})
 
 
-@app.route("/v1/messages", methods=["POST"])
-@app.route("/anthropic/v1/messages", methods=["POST"])
+@flask_app.route("/v1/messages", methods=["POST"])
+@flask_app.route("/anthropic/v1/messages", methods=["POST"])
 def anthropic_messages():
     options = oc.parse_anthropic_request(request_json())
     credentials = request_credentials()
@@ -1066,7 +1112,7 @@ def anthropic_messages():
 # Legacy text completions
 # --------------------------------------------------------------------------- #
 
-@app.route("/v1/completions", methods=["POST"])
+@flask_app.route("/v1/completions", methods=["POST"])
 def legacy_completions():
     options = oc.parse_completion_request(request_json())
     credentials = request_credentials()
@@ -1141,7 +1187,7 @@ def legacy_completions():
 # Files
 # --------------------------------------------------------------------------- #
 
-@app.route("/v1/files", methods=["POST"])
+@flask_app.route("/v1/files", methods=["POST"])
 def upload_file():
     credentials = request_credentials()
     upload = request.files.get("file")
@@ -1192,7 +1238,7 @@ def upload_file():
     return jsonify(public_file_object(record))
 
 
-@app.route("/v1/files", methods=["GET"])
+@flask_app.route("/v1/files", methods=["GET"])
 def list_files():
     purpose = request.args.get("purpose")
     return jsonify({
@@ -1201,7 +1247,7 @@ def list_files():
     })
 
 
-@app.route("/v1/files/<file_id>", methods=["GET"])
+@flask_app.route("/v1/files/<file_id>", methods=["GET"])
 def get_file(file_id):
     record = FILES.get(file_id)
     if record is None:
@@ -1211,7 +1257,7 @@ def get_file(file_id):
     return jsonify(public_file_object(record))
 
 
-@app.route("/v1/files/<file_id>/content", methods=["GET"])
+@flask_app.route("/v1/files/<file_id>/content", methods=["GET"])
 def get_file_content(file_id):
     record = FILES.get(file_id)
     if record is None or not record.get("text"):
@@ -1221,7 +1267,7 @@ def get_file_content(file_id):
     return Response(record["text"], mimetype="text/plain; charset=utf-8")
 
 
-@app.route("/v1/files/<file_id>", methods=["DELETE"])
+@flask_app.route("/v1/files/<file_id>", methods=["DELETE"])
 def delete_file(file_id):
     if not FILES.delete(file_id):
         raise oc.ApiError(f"Unknown file '{file_id}'.", 404, code="not_found")
@@ -1232,7 +1278,7 @@ def delete_file(file_id):
 # Models / health / UI
 # --------------------------------------------------------------------------- #
 
-@app.route("/v1/models", methods=["GET"])
+@flask_app.route("/v1/models", methods=["GET"])
 def list_models():
     return jsonify({
         "object": "list",
@@ -1249,7 +1295,7 @@ def list_models():
     })
 
 
-@app.route("/v1/models/<model_id>", methods=["GET"])
+@flask_app.route("/v1/models/<model_id>", methods=["GET"])
 def get_model(model_id):
     for identifier, description in oc.MODEL_CATALOG:
         if identifier == model_id:
@@ -1263,7 +1309,7 @@ def get_model(model_id):
     raise oc.ApiError(f"Unknown model '{model_id}'.", 404, code="model_not_found")
 
 
-@app.route("/health", methods=["GET"])
+@flask_app.route("/health", methods=["GET"])
 def health():
     credentials = default_credentials()
     return jsonify({
@@ -1274,14 +1320,14 @@ def health():
     })
 
 
-@app.route("/readyz", methods=["GET"])
+@flask_app.route("/readyz", methods=["GET"])
 def readyz():
     credentials = default_credentials()
     ready = bool(credentials[0] and credentials[1])
     return jsonify({"status": "ready" if ready else "no_auth"}), (200 if ready else 503)
 
 
-@app.route("/v1/models/capabilities", methods=["GET"])
+@flask_app.route("/v1/models/capabilities", methods=["GET"])
 def model_capabilities():
     return jsonify({
         "object": "list",
@@ -1310,8 +1356,8 @@ def model_capabilities():
     })
 
 
-@app.route("/", methods=["GET"])
-@app.route("/ui", methods=["GET"])
+@flask_app.route("/", methods=["GET"])
+@flask_app.route("/ui", methods=["GET"])
 def index():
     try:
         return send_from_directory("templates", "index.html")
@@ -1329,12 +1375,12 @@ def index():
 # Errors / CORS
 # --------------------------------------------------------------------------- #
 
-@app.errorhandler(oc.ApiError)
+@flask_app.errorhandler(oc.ApiError)
 def handle_api_error(error):
     return jsonify(error.payload()), error.status
 
 
-@app.errorhandler(404)
+@flask_app.errorhandler(404)
 def handle_not_found(error):  # noqa: ARG001
     return jsonify({
         "error": {
@@ -1344,7 +1390,7 @@ def handle_not_found(error):  # noqa: ARG001
     }), 404
 
 
-@app.errorhandler(405)
+@flask_app.errorhandler(405)
 def handle_method_not_allowed(error):  # noqa: ARG001
     return jsonify({
         "error": {
@@ -1354,7 +1400,7 @@ def handle_method_not_allowed(error):  # noqa: ARG001
     }), 405
 
 
-@app.errorhandler(413)
+@flask_app.errorhandler(413)
 def handle_too_large(error):  # noqa: ARG001
     return jsonify({
         "error": {
@@ -1364,7 +1410,7 @@ def handle_too_large(error):  # noqa: ARG001
     }), 413
 
 
-@app.errorhandler(500)
+@flask_app.errorhandler(500)
 def handle_internal(error):  # noqa: ARG001
     return jsonify({
         "error": {
@@ -1374,7 +1420,7 @@ def handle_internal(error):  # noqa: ARG001
     }), 500
 
 
-@app.after_request
+@flask_app.after_request
 def add_cors_headers(response):
     response.headers.setdefault(
         "Access-Control-Allow-Origin", os.environ.get("CORS_ORIGIN", "*")
@@ -1390,7 +1436,7 @@ def add_cors_headers(response):
     return response
 
 
-@app.before_request
+@flask_app.before_request
 def handle_preflight():
     if request.method == "OPTIONS":
         return Response(status=204)
@@ -1416,7 +1462,11 @@ def main():
             "'Authorization: Bearer <ds_session_id>:<token>'."
         )
     print(f"Starting DeepSeek API server on {args.host}:{args.port}")
-    app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+    flask_app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+
+
+# ASGI entry point: `uvicorn server:app` (`server:flask_app` is the WSGI app).
+app = ASGIApp(flask_app)
 
 
 if __name__ == "__main__":
