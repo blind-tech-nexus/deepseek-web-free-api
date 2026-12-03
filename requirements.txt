@@ -7,3 +7,4 @@ term-image
 wcwidth
 toml
 flask
+asgiref

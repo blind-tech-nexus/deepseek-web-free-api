@@ -111,6 +111,20 @@ WALKABLE_PATCH_SUFFIXES = frozenset(
     {"response", "content", "fragment", "fragments", "results", "text"}
 )
 
+# DeepSeek's gateway intermittently rejects a freshly issued proof with
+# `40300 MISSING_HEADER` ("请求未携带验证信息"); the next challenge is accepted, so
+# completion and upload retry with a new proof instead of failing the request.
+POW_RETRY_ATTEMPTS = 3
+POW_RETRY_BACKOFF = 0.8
+POW_REJECTION_MARKERS = ("MISSING_HEADER", "40300", "请求未携带验证信息")
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def is_pow_rejection(body):
+    '''True when an upstream body means the PoW proof was not accepted.'''
+    return isinstance(body, str) and any(marker in body for marker in POW_REJECTION_MARKERS)
+
+
 # Path suffixes we know about but deliberately ignore.
 IGNORED_PATCH_SUFFIXES = frozenset(
     {
@@ -576,12 +590,14 @@ class DeepSeekStreamParser:
 class DeepSeekChat:
     '''Minimal client for DeepSeek's internal web API.'''
 
-    def __init__(self, ds_session_id, authorization_token, base_url=None, timeout=60):
+    def __init__(self, ds_session_id, authorization_token, base_url=None, timeout=60,
+                 pow_retries=POW_RETRY_ATTEMPTS):
         self.session = requests.Session()
         self.base_url = (base_url or BASE_URL).rstrip("/")
         self.session.cookies.set("ds_session_id", ds_session_id)
         self.authorization = authorization_token
         self.timeout = timeout
+        self.pow_retries = max(1, int(pow_retries or 1))
         self.headers = {
             "accept": "*/*",
             "accept-language": "zh-CN,zh;q=0.9,fr;q=0.8",
@@ -668,6 +684,20 @@ class DeepSeekChat:
         challenge.setdefault("target_path", target_path)
         return challenge
 
+    def fresh_pow_proof(self, target_path=COMPLETION_PATH):
+        '''Fetch a challenge and solve it.
+
+        Returns `(proof, error)`; `proof` is the base64 value for the
+        `x-ds-pow-response` header.
+        '''
+        challenge_data = self.create_pow_challenge(target_path)
+        if not challenge_data:
+            return None, f"Can't create PoW challenge. {self.last_error or ''}".strip()
+        solved, proof = self.solve_pow_challenge(challenge_data)
+        if not solved:
+            return None, "Can't solve PoW challenge."
+        return proof, None
+
     def solve_pow_challenge(self, challenge_data):
         try:
             from .DeepSeekWASM import solve_wasm
@@ -702,26 +732,6 @@ class DeepSeekChat:
         if not isinstance(file_bytes, (bytes, bytearray)) or not file_bytes:
             return {"ok": False, "error": "Empty file payload."}
 
-        challenge_data = self.create_pow_challenge(FILE_UPLOAD_PATH)
-        if not challenge_data:
-            return {
-                "ok": False,
-                "error": f"Can't create upload PoW challenge. {self.last_error or ''}".strip(),
-            }
-        solved, pow_response = self.solve_pow_challenge(challenge_data)
-        if not solved:
-            return {"ok": False, "error": "Can't solve upload PoW challenge."}
-
-        # `requests` owns the multipart Content-Type; sending the JSON one or a
-        # stale PoW header corrupts the upload.
-        headers = {
-            key: value
-            for key, value in self._session_headers().items()
-            if key.lower() not in ("content-type", "x-ds-pow-response")
-        }
-        headers["x-ds-pow-response"] = pow_response
-        headers["accept"] = "*/*"
-
         files = {
             "file": (
                 filename or "upload.bin",
@@ -729,22 +739,56 @@ class DeepSeekChat:
                 mime_type or "application/octet-stream",
             )
         }
-        try:
-            response = self.session.post(
-                f"{self.base_url}{FILE_UPLOAD_PATH}",
-                headers=headers,
-                files=files,
-                timeout=timeout or max(self.timeout, 180),
-            )
-        except requests.RequestException as exc:
-            self.last_error = str(exc)
-            return {"ok": False, "error": f"Upload failed: {exc}"}
 
-        if response.status_code != 200:
+        response = None
+        attempts = self.pow_retries
+        for attempt in range(1, attempts + 1):
+            pow_response, failure = self.fresh_pow_proof(FILE_UPLOAD_PATH)
+            if pow_response is None:
+                if attempt < attempts:
+                    time.sleep(POW_RETRY_BACKOFF * attempt)
+                    continue
+                return {"ok": False, "error": f"Upload failed: {failure}"}
+
+            # `requests` owns the multipart Content-Type; sending the JSON one or
+            # a stale PoW header corrupts the upload.
+            headers = {
+                key: value
+                for key, value in self._session_headers().items()
+                if key.lower() not in ("content-type", "x-ds-pow-response")
+            }
+            headers["x-ds-pow-response"] = pow_response
+            headers["accept"] = "*/*"
+
+            try:
+                response = self.session.post(
+                    f"{self.base_url}{FILE_UPLOAD_PATH}",
+                    headers=headers,
+                    files=files,
+                    timeout=timeout or max(self.timeout, 180),
+                )
+            except requests.RequestException as exc:
+                self.last_error = str(exc)
+                if attempt < attempts:
+                    time.sleep(POW_RETRY_BACKOFF * attempt)
+                    continue
+                return {"ok": False, "error": f"Upload failed: {exc}"}
+
+            if response.status_code == 200:
+                break
+
             self.last_error = f"HTTP {response.status_code}: " + str(
                 getattr(response, "text", "")
             )[:500]
+            retryable = (
+                response.status_code in RETRYABLE_STATUS_CODES
+                or is_pow_rejection(self.last_error)
+            )
+            if retryable and attempt < attempts:
+                time.sleep(POW_RETRY_BACKOFF * attempt)
+                continue
             return {"ok": False, "error": self.last_error}
+
         try:
             payload = response.json()
         except ValueError:
@@ -909,17 +953,6 @@ class DeepSeekChat:
                     "content": f"Can't create chat session. {self.last_error or ''}".strip(),
                 }
 
-        challenge_data = self.create_pow_challenge()
-        if not challenge_data:
-            return {
-                "ok": False,
-                "content": f"Can't create PoW challenge. {self.last_error or ''}".strip(),
-            }
-
-        value, pow_response = self.solve_pow_challenge(challenge_data)
-        if not value:
-            return {"ok": False, "content": "Can't solve PoW challenge."}
-
         payload = self.build_completion_payload(
             message,
             model_type=model_type,
@@ -971,35 +1004,60 @@ class DeepSeekChat:
             '''Walk one SSE data payload, updating the shared stream state.'''
             stream.parse_payload(data, line)
 
-        headers = self._session_headers()
-        headers["x-ds-pow-response"] = pow_response
-        headers["accept"] = "text/event-stream"
-
         url = f"{self.base_url}{COMPLETION_PATH}"
-        try:
-            response = self.session.post(
-                url,
-                headers=headers,
-                data=json.dumps(payload),
-                timeout=self.timeout,
-                stream=True,
+        attempts = self.pow_retries
+        response = None
+
+        for attempt in range(1, attempts + 1):
+            pow_response, failure = self.fresh_pow_proof()
+            if pow_response is None:
+                if attempt < attempts:
+                    time.sleep(POW_RETRY_BACKOFF * attempt)
+                    continue
+                return {"ok": False, "content": failure}
+
+            headers = self._session_headers()
+            headers["x-ds-pow-response"] = pow_response
+            headers["accept"] = "text/event-stream"
+
+            try:
+                response = self.session.post(
+                    url,
+                    headers=headers,
+                    data=json.dumps(payload),
+                    timeout=self.timeout,
+                    stream=True,
+                )
+            except requests.RequestException as exc:
+                self.last_error = str(exc)
+                if attempt < attempts:
+                    time.sleep(POW_RETRY_BACKOFF * attempt)
+                    continue
+                return {"ok": False, "content": f"Request to DeepSeek failed: {exc}"}
+
+            content_type = response.headers.get("content-type", "")
+            if response.status_code == 200 and "text/event-stream" in content_type:
+                break
+
+            body = getattr(response, "text", "")
+            self.last_error = f"HTTP {response.status_code}: {body}"[:500]
+            retryable = (
+                is_pow_rejection(body)
+                or response.status_code in RETRYABLE_STATUS_CODES
             )
+            if retryable and attempt < attempts:
+                time.sleep(POW_RETRY_BACKOFF * attempt)
+                continue
             if response.status_code != 200:
-                body = getattr(response, "text", "")
                 print(f"HTTP ERROR: {response.status_code}\n{body}")
                 return {
                     "ok": False,
                     "content": f"HTTP {response.status_code}: {body}"[:2000],
                     "status_code": response.status_code,
                 }
+            return {"ok": False, "content": body}
 
-            content_type = response.headers.get("content-type", "")
-            if "text/event-stream" not in content_type:
-                full_content = b""
-                for chunk in response.iter_content(chunk_size=8192):
-                    full_content += chunk
-                return {"ok": False, "content": full_content.decode("utf-8", "replace")}
-
+        try:
             if printing:
                 print("", flush=True)
 

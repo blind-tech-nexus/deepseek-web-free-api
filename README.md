@@ -95,6 +95,17 @@ pip install -r requirements.txt
 python server.py --host 0.0.0.0 --port 8000
 ```
 
+`server:app` is an ASGI3 front-end, so the gateway also runs under Uvicorn
+(Flask itself is WSGI; requests are bridged through `asgiref`, and SSE bodies
+stream chunk by chunk). The plain WSGI app is exported as `server:flask_app`
+for gunicorn/waitress, and `python server.py` still serves it directly.
+
+```bash
+uvicorn server:app --host 0.0.0.0 --port 8000
+# or WSGI:
+gunicorn server:flask_app -b 0.0.0.0:8000
+```
+
 `POST /v1/chat/completions`, streaming, tool calls and attachments work with the official
 SDKs and with any client that speaks the OpenAI wire format.
 
