@@ -20,6 +20,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 '''
 
 import json
+import os
+import threading
 import time
 from traceback import format_exc as backtrace
 
@@ -360,6 +362,7 @@ class DeepSeekStreamParser:
         self.thinktime = 0
         self.title = ""
         self.citation = {}
+        self.error = None
         self.unparsed = []
 
     # -- line oriented ----------------------------------------------------- #
@@ -469,6 +472,14 @@ class DeepSeekStreamParser:
 
         # Fragment descriptors: {"type": "THINK"|"RESPONSE", "content": "..."}
         if isinstance(data.get("type"), str) and data["type"].strip():
+            fragment_type = data["type"].strip().upper()
+            if fragment_type in ("ERROR", "ERR"):
+                # DeepSeek reports model-side failures (content too long, quota,
+                # ...) as a stream frame, not an HTTP status.
+                message = data.get("content") or data.get("msg") or "DeepSeek returned an error."
+                self.error = str(message)
+                self.emit("error", self.error)
+                return
             self._set_mode(data["type"])
             for key in ("content", "text"):
                 if isinstance(data.get(key), str):
@@ -503,6 +514,11 @@ class DeepSeekStreamParser:
         if self.generate_mode == GENERATE_MODE_SEARCH and isinstance(data.get("results"), (list, tuple)):
             self.parse_payload(data["results"], line)
             return
+
+        if "accumulated_token_usage" in data:
+            self.token_usage = data.get("accumulated_token_usage") or self.token_usage
+            if set(data.keys()) <= {"accumulated_token_usage"}:
+                return
 
         # Known-but-uninteresting metadata, silently accepted.
         if set(data.keys()) & {"updated_at", "inserted_at", "status", "quasi_status",
@@ -593,9 +609,16 @@ class DeepSeekChat:
     def __init__(self, ds_session_id, authorization_token, base_url=None, timeout=60,
                  pow_retries=POW_RETRY_ATTEMPTS):
         self.session = requests.Session()
-        self.base_url = (base_url or BASE_URL).rstrip("/")
+        self.base_url = (
+            base_url or os.environ.get("DEEPSEEK_BASE_URL") or BASE_URL
+        ).rstrip("/")
         self.session.cookies.set("ds_session_id", ds_session_id)
-        self.authorization = authorization_token
+        token = str(authorization_token or "").strip()
+        if token.lower().startswith("bearer "):
+            # Browsers show the header value as "Bearer <token>"; the web client
+            # sends the token alone, so both spellings are accepted.
+            token = token[7:].strip()
+        self.authorization = token
         self.timeout = timeout
         self.pow_retries = max(1, int(pow_retries or 1))
         self.headers = {
@@ -618,6 +641,15 @@ class DeepSeekChat:
         self.chat_session_id = None
         self.parent_message_id = None
         self.last_error = None
+        # One DeepSeek chat answers one prompt at a time; the gateway pools
+        # clients across threads, so requests are serialised per client.
+        self._lock = threading.RLock()
+
+    def reset_session(self):
+        '''Forget the remote chat so the next call starts a fresh one.'''
+        with self._lock:
+            self.chat_session_id = None
+            self.parent_message_id = None
 
     # -- protocol steps ---------------------------------------------------- #
 
@@ -723,6 +755,10 @@ class DeepSeekChat:
     # -- attachments ------------------------------------------------------- #
 
     def upload_file(self, file_bytes, filename, mime_type=None, timeout=None):
+        with self._lock:
+            return self._upload_file_locked(file_bytes, filename, mime_type, timeout)
+
+    def _upload_file_locked(self, file_bytes, filename, mime_type=None, timeout=None):
         '''Upload an image or document to the web file endpoint.
 
         Returns `{"ok": True, "file_id": str, "file": dict}` or
@@ -804,6 +840,10 @@ class DeepSeekChat:
         return {"ok": True, "file_id": str(file_id), "file": biz_data}
 
     def fetch_files(self, file_ids):
+        with self._lock:
+            return self._fetch_files_locked(file_ids)
+
+    def _fetch_files_locked(self, file_ids):
         '''Return the parse state of previously uploaded files.'''
         ids = [str(item) for item in (file_ids or []) if item]
         if not ids:
@@ -931,6 +971,18 @@ class DeepSeekChat:
                      search_enabled=False, model_type=MODEL_TYPE_DEFAULT,
                      reasoning_effort=None, on_event=None, extra_payload=None,
                      ref_file_ids=None):
+        with self._lock:
+            return self._send_message_locked(
+                message, printing=printing, thinking_enabled=thinking_enabled,
+                search_enabled=search_enabled, model_type=model_type,
+                reasoning_effort=reasoning_effort, on_event=on_event,
+                extra_payload=extra_payload, ref_file_ids=ref_file_ids,
+            )
+
+    def _send_message_locked(self, message, printing=None, thinking_enabled=False,
+                             search_enabled=False, model_type=MODEL_TYPE_DEFAULT,
+                             reasoning_effort=None, on_event=None, extra_payload=None,
+                             ref_file_ids=None):
         '''Send one prompt and stream the answer.
 
         `printing`
@@ -1049,7 +1101,6 @@ class DeepSeekChat:
                 time.sleep(POW_RETRY_BACKOFF * attempt)
                 continue
             if response.status_code != 200:
-                print(f"HTTP ERROR: {response.status_code}\n{body}")
                 return {
                     "ok": False,
                     "content": f"HTTP {response.status_code}: {body}"[:2000],
@@ -1063,6 +1114,9 @@ class DeepSeekChat:
 
             for raw_line in response.iter_lines(decode_unicode=False):
                 stream.feed_line(raw_line)
+
+            if stream.error:
+                return {"ok": False, "content": stream.error, "chat_session_id": self.chat_session_id}
 
             if stream.message_id is None and stream.response_message_id is not None:
                 stream.message_id = stream.response_message_id

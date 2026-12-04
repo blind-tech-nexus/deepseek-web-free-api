@@ -16,7 +16,11 @@ formats into one prompt, and converts the answer back into structured objects:
 * response objects, chat chunks and streaming event payloads.
 '''
 
+import base64
+import gzip
+import hashlib
 import json
+import os
 import re
 import time
 import uuid
@@ -37,6 +41,44 @@ MODEL_IDS = tuple(entry[0] for entry in MODEL_CATALOG)
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 CHAT_ROLES = ("system", "developer", "user", "assistant", "tool", "function")
+
+# The web chat rejects oversized single inputs ("内容超长，请删减后再试" since the
+# November 2026 caps), so prompts are budgeted in characters before they are sent.
+DEFAULT_MAX_PROMPT_CHARS = int(os.environ.get("DEEPSEEK_MAX_PROMPT_CHARS", "40000"))
+DEFAULT_MAX_TOOL_RESULT_CHARS = int(
+    os.environ.get("DEEPSEEK_MAX_TOOL_RESULT_CHARS", "16000")
+)
+COMPACT_MARKER = "[Earlier context compacted by deepseek-web-gateway]"
+
+# Markers DeepSeek returns as *content* (an HTTP 200 answer) instead of an error.
+_UPSTREAM_ERRORS = (
+    (
+        "auth",
+        (
+            "invalid_token", "authorization failed", "登录信息已失效",
+            "signed out", "signed out of your account", "unauthorized",
+            "invalid token",
+        ),
+    ),
+    (
+        "context_length",
+        (
+            "内容超长", "请删减", "content too long", "содержание слишком длинное",
+            "prompt is too long", "input is too long",
+        ),
+    ),
+    (
+        "conversation_limit",
+        (
+            "消息数量达到上限", "开启新对话", "length limit reached",
+            "start a new chat", "too many messages",
+        ),
+    ),
+    (
+        "rate_limit",
+        ("请求过于频繁", "rate limit", "too many requests", "usage quota", "请稍后重试"),
+    ),
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -370,21 +412,24 @@ def normalize_response_format(value, *, responses_style=False):
 
 _TOOL_MANUAL_HEADER = """# Tools
 
-You can call the tools listed below. There is no other way to run them.
+You can run the tools listed below. They are the only way to inspect or change
+anything: there is no shell and no other channel.
 
-To call a tool, reply with one fenced block and nothing else:
+To call a tool, reply with one fenced block per call and nothing else:
 
 ```tool_call
 {"name": "<tool_name>", "arguments": {"<parameter>": <value>}}
 ```
 
 Rules:
-- Use only the tool names listed below and only their declared parameters.
-- Send one block per call; several blocks may be sent in one reply.
-- `arguments` must be valid JSON: no comments, no trailing commas.
-- When a tool is not needed, answer normally in plain text and call nothing.
-- Tool output arrives as `<tool_result call_id="...">...</tool_result>` blocks.
-  Never invent tool results.
+- Use only the tool names below, with only their declared parameters and types.
+- `arguments` must be valid JSON: no comments, no trailing commas, no ellipses.
+- Send several blocks in one reply only when the calls are independent.
+- When no tool is needed, answer normally in plain text and call nothing.
+- Tool output is supplied by the system as `<tool_result call_id="...">` blocks.
+  Never write `<tool_result>`, `User:` or `Assistant:` yourself, and never invent
+  output; wait for the real result.
+- After a tool result, keep going: call the next tool or give the final answer.
 
 Available tools (JSON Schema):
 ```json"""
@@ -393,15 +438,20 @@ Available tools (JSON Schema):
 def format_tool_manual(tools, tool_choice=None):
     if not tools:
         return ""
-    listing = [
-        {
-            "name": tool["name"],
-            "description": tool.get("description") or "",
-            "parameters": tool.get("parameters")
-            or {"type": "object", "properties": {}},
-        }
-        for tool in tools
-    ]
+    listing = []
+    for tool in tools:
+        spec = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = spec.get("name")
+        if not name:
+            continue
+        listing.append(
+            {
+                "name": name,
+                "description": spec.get("description") or "",
+                "parameters": spec.get("parameters")
+                or {"type": "object", "properties": {}},
+            }
+        )
     body = json.dumps(listing, ensure_ascii=False, indent=2)
     lines = [_TOOL_MANUAL_HEADER, body, "```"]
 
@@ -459,14 +509,68 @@ def render_tool_calls(tool_calls):
     return "\n".join(blocks)
 
 
-_TOOL_BLOCK_RE = re.compile(
-    r"```(?:tool_call|tool_calls|tool|json|jsonc)?[ \t]*\r?\n(.*?)```", re.S
+_ANY_FENCE_RE = re.compile(r"```[^\n]*\r?\n(.*?)```", re.S)
+_TOOL_FENCE_RE = re.compile(
+    r"```[ \t]*(?P<lang>tool_call|tool_calls|tool|function_call|invoke|json|jsonc)?"
+    r"[ \t]*\r?\n(?P<body>.*?)```",
+    re.S | re.I,
 )
-_TOOL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+_TOOL_FENCE_LANGS = frozenset(
+    {"tool_call", "tool_calls", "tool", "function_call", "invoke"}
+)
+_TOOL_TAG_RE = re.compile(
+    r"<(?:tool_call|function_call|invoke)>\s*(.*?)\s*</(?:tool_call|function_call|invoke)>",
+    re.S | re.I,
+)
 _TOOL_CALL_LINE_RE = re.compile(
     r"TOOL_CALL\s*:\s*([A-Za-z0-9_.\-]+)\s*(?:\r?\n+\s*)?arguments\s*:\s*",
     re.I,
 )
+
+# DeepSeek's web model is post-trained on its own tool dialect and regularly
+# emits that instead of the fenced block it was asked for: either the legacy
+# special-token run (`tool_calls_begin … tool_sep …`) or the newer DSML envelope
+# (`<｜｜DSML｜｜invoke name="…"><｜｜DSML｜｜parameter …>`). Both are parsed below; markers use
+# fullwidth pipes (U+FF5C) and U+2581, so the text is normalised first (1:1
+# character mapping, so match offsets still index the original string).
+_MARKER_MAP = str.maketrans({"\uff5c": "|", "\u2581": "_"})
+_DSML_TAG = r"</?(?:\|{0,2}[^<>|\s]{0,16}\|{0,2})"
+_DSML_WRAPPER_RE = re.compile(
+    _DSML_TAG + r"\s*(?:tool_calls|function_calls)\b[^>]*>(?P<body>.*?)"
+    r"(?:" + _DSML_TAG + r"\s*(?:tool_calls|function_calls)\s*>|$)",
+    re.S | re.I,
+)
+_DSML_INVOKE_RE = re.compile(_DSML_TAG + r"\s*invoke\b(?P<attrs>[^>]*)>", re.I)
+_DSML_INVOKE_CLOSE_RE = re.compile(_DSML_TAG + r"\s*invoke\s*>", re.I)
+_DSML_PARAM_RE = re.compile(_DSML_TAG + r"\s*parameter\b(?P<attrs>[^>]*)>", re.I)
+_DSML_PARAM_CLOSE_RE = re.compile(_DSML_TAG + r"\s*parameter\s*>\s*$", re.I)
+_ATTR_NAME_RE = re.compile(r"""name\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+_ATTR_STRING_RE = re.compile(r"""string\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+
+_TOKEN_WRAPPER_RE = re.compile(
+    r"<\|tool_calls_begin\|>(?P<body>.*?)(?:<\|tool_calls_end\|>|$)", re.S
+)
+_TOKEN_CALL_RE = re.compile(
+    r"<\|tool_call_begin\|>\s*(?P<name>[^<\s]+?)\s*<\|tool_sep\|>"
+    r"(?P<args>.*?)(?:<\|tool_call_end\|>|(?=<\|tool_call_begin\|>)|$)",
+    re.S,
+)
+
+# Markers that are syntax wherever they appear, even when the construct around
+# them was cut off mid-stream; they must never reach a client as prose.
+_SPECIAL_MARKER_RE = re.compile(
+    r"<\|(?:"
+    r"begin_of_sentence|end_of_sentence|endoftext|start_of_turn|end_of_turn"
+    r"|tool_calls_begin|tool_calls_end|tool_call_begin|tool_call_end"
+    r"|tool_sep|tool_calls|tool_call|function_call|invoke|parameter"
+    r")\|>",
+    re.I,
+)
+
+_ROLE_PREFIX_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:Assistant|AI)\s*:(?:[ \t]*\r?\n)?[ \t]*", re.I
+)
+_TOOL_RESULT_BLOCK_RE = re.compile(r"<tool_result\b[^>]*>.*?</tool_result>", re.S | re.I)
 
 
 def _match_json(text, start):
@@ -566,68 +670,114 @@ def _looks_like_tool_payload(value):
     )
 
 
+def clean_assistant_text(text):
+    '''Drop transcript artefacts a model occasionally imitates.
+
+    The model sometimes continues the rendered transcript (``Assistant:``) or
+    writes fake ``<tool_result>`` blocks; neither belongs in an answer.
+    '''
+    if not text:
+        return text
+    cleaned = _ROLE_PREFIX_RE.sub("", text)
+    cleaned = _TOOL_RESULT_BLOCK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _attr(regex, attrs):
+    match = regex.search(attrs or "")
+    if not match:
+        return None
+    return match.group(1) if match.group(1) is not None else match.group(2)
+
+
+def _parse_dsml_block(body, base=0):
+    '''Turn one DSML body into `(name, arguments, span)` triples.'''
+    calls = []
+    starts = [match.start() for match in _DSML_INVOKE_RE.finditer(body)]
+    starts.append(len(body))
+    for index in range(len(starts) - 1):
+        start, end = starts[index], starts[index + 1]
+        match = _DSML_INVOKE_RE.match(body, start)
+        if match is None:
+            continue
+        name = _attr(_ATTR_NAME_RE, match.group("attrs"))
+        if not name:
+            continue
+        inner = body[match.end():end]
+        params = {}
+        param_starts = [pm.start() for pm in _DSML_PARAM_RE.finditer(inner)]
+        param_starts.append(len(inner))
+        for position in range(len(param_starts) - 1):
+            p_start, p_end = param_starts[position], param_starts[position + 1]
+            param = _DSML_PARAM_RE.match(inner, p_start)
+            if param is None:
+                continue
+            key = _attr(_ATTR_NAME_RE, param.group("attrs"))
+            if not key:
+                continue
+            value = _DSML_PARAM_CLOSE_RE.sub("", inner[param.end():p_end]).strip()
+            as_string = (_attr(_ATTR_STRING_RE, param.group("attrs")) or "true").lower()
+            if as_string == "false":
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    pass
+            params[key] = value
+        # The span ends at the closing invoke tag when there is one, so removing
+        # the call never swallows the prose that follows it.
+        close = _DSML_INVOKE_CLOSE_RE.search(body, match.end(), end)
+        span_end = close.end() if close else match.end()
+        calls.append((name.strip(), params, (base + start, base + span_end)))
+    return calls
+
+
+def _parse_native_block(body, base=0):
+    '''Turn a legacy `tool_call_begin … tool_sep …` body into call triples.'''
+    calls = []
+    for match in _TOKEN_CALL_RE.finditer(body):
+        name = match.group("name").strip()
+        if "." in name:
+            name = name.rsplit(".", 1)[-1]
+        raw = match.group("args").strip()
+        try:
+            arguments = json.loads(raw) if raw else {}
+        except ValueError:
+            arguments = {"input": raw}
+        if not isinstance(arguments, (dict, list)):
+            arguments = {"input": arguments}
+        start, end = match.span()
+        if body.startswith("<|tool_call_end|>", end):
+            end += len("<|tool_call_end|>")
+        calls.append((name, arguments, (base + start, base + end)))
+    return calls
+
+
+def _covered(start, end, spans):
+    return any(span_start <= start and end <= span_end for span_start, span_end in spans)
+
+
 def extract_tool_calls(text, allowed_names):
     '''Parse tool calls out of a model answer.
 
     Returns `(content_without_calls, calls)`, where each call is an OpenAI
-    `tool_calls` entry. Unknown tool names are ignored.
+    `tool_calls` entry. Calls to tools that were not declared are dropped, and
+    the syntax that carried them is removed from the answer either way, so a
+    client never receives DeepSeek's markers as text. Accepted dialects: the
+    fenced block the prompt teaches, `<tool_call>` tags, bare JSON envelopes,
+    DeepSeek DSML invoke/parameter blocks and the legacy special-token run.
     '''
     if not text:
         return "", []
     allowed = {name for name in (allowed_names or []) if name}
     if not allowed:
-        return text, []
+        return clean_assistant_text(text), []
 
-    spans = []
-    candidates = []
-
-    for match in _TOOL_BLOCK_RE.finditer(text):
-        spans.append(match.span())
-        body = match.group(1).strip()
-        if not body:
-            continue
-        try:
-            candidates.append(json.loads(body))
-        except ValueError:
-            for _start, _end, value in _iter_json_blobs(body):
-                candidates.append(value)
-
-    for match in _TOOL_TAG_RE.finditer(text):
-        spans.append(match.span())
-        body = match.group(1).strip()
-        try:
-            candidates.append(json.loads(body))
-        except ValueError:
-            for _start, _end, value in _iter_json_blobs(body):
-                candidates.append(value)
-
-    # Bare envelopes such as {"tool_call": {...}} are accepted when they carry
-    # an explicit tool envelope; bare argument objects in prose are not.
-    for start, end, value in _iter_json_blobs(text):
-        if any(span_start <= start and end <= span_end for span_start, span_end in spans):
-            continue
-        if isinstance(value, dict) and any(
-            key in value for key in ("tool_calls", "tool_call", "function_call")
-        ):
-            spans.append((start, end))
-            candidates.append(value)
-
-    # `TOOL_CALL: name` followed by an `arguments: {...}` line.
-    for match in _TOOL_CALL_LINE_RE.finditer(text):
-        blob_start = match.end()
-        for start, end, value in _iter_json_blobs(text, blob_start):
-            if start - blob_start > 8:
-                continue
-            spans.append((match.start(), end))
-            arguments = value if isinstance(value, dict) else {"input": value}
-            candidates.append({"name": match.group(1), "arguments": arguments})
-            break
-
+    normal = text.translate(_MARKER_MAP)
     calls = []
-    for candidate in candidates:
-        if not _looks_like_tool_payload(candidate):
-            continue
-        for name, arguments in _calls_from_value(candidate):
+    removed = []
+
+    def keep(pairs):
+        for name, arguments in pairs:
             if name not in allowed:
                 continue
             calls.append(
@@ -643,20 +793,104 @@ def extract_tool_calls(text, allowed_names):
                 }
             )
 
-    if not calls:
-        return text, []
+    def pairs_from_json(blob):
+        try:
+            values = [json.loads(blob)]
+        except ValueError:
+            values = [value for _start, _end, value in _iter_json_blobs(blob)]
+        pairs = []
+        for value in values:
+            if _looks_like_tool_payload(value):
+                pairs.extend(_calls_from_value(value))
+        return pairs
 
-    # Remove the matched spans, leaving any surrounding prose intact.
+    for match in _TOOL_FENCE_RE.finditer(normal):
+        body = match.group("body").strip()
+        if not body:
+            continue
+        lang = (match.group("lang") or "").lower()
+        pairs = pairs_from_json(body)
+        if not pairs and lang not in _TOOL_FENCE_LANGS:
+            continue  # a plain code fence is left alone
+        removed.append(match.span())
+        keep(pairs)
+
+    for match in _TOOL_TAG_RE.finditer(normal):
+        removed.append(match.span())
+        keep(pairs_from_json(match.group(1).strip()))
+
+    wrapped_dsml = False
+    for match in _DSML_WRAPPER_RE.finditer(normal):
+        wrapped_dsml = True
+        removed.append(match.span())
+        keep(
+            (name, arguments)
+            for name, arguments, _span in _parse_dsml_block(match.group("body"))
+        )
+
+    wrapped_native = False
+    for match in _TOKEN_WRAPPER_RE.finditer(normal):
+        wrapped_native = True
+        removed.append(match.span())
+        keep(
+            (name, arguments)
+            for name, arguments, _span in _parse_native_block(match.group("body"))
+        )
+
+    # Unwrapped dialects (a bare invoke, a bare special-token run).
+    if not wrapped_dsml and _DSML_INVOKE_RE.search(normal):
+        for name, arguments, span in _parse_dsml_block(normal):
+            removed.append(span)
+            keep([(name, arguments)])
+
+    if not wrapped_native:
+        for name, arguments, span in _parse_native_block(normal):
+            removed.append(span)
+            keep([(name, arguments)])
+
+    # Bare envelopes such as {"tool_call": {...}} are accepted when they carry
+    # an explicit tool envelope; bare argument objects in prose are not.
+    for start, end, value in _iter_json_blobs(normal):
+        if _covered(start, end, removed):
+            continue
+        if isinstance(value, dict) and any(
+            key in value for key in ("tool_calls", "tool_call", "function_call")
+        ):
+            removed.append((start, end))
+            keep(_calls_from_value(value))
+
+    # `TOOL_CALL: name` followed by an `arguments: {...}` line.
+    for match in _TOOL_CALL_LINE_RE.finditer(normal):
+        if _covered(match.start(), match.end(), removed):
+            continue
+        blob_start = match.end()
+        for start, end, value in _iter_json_blobs(normal, blob_start):
+            if start - blob_start > 8:
+                continue
+            arguments = value if isinstance(value, dict) else {"input": value}
+            removed.append((match.start(), end))
+            keep([(match.group(1), arguments)])
+            break
+
+    # A marker that survived (an unterminated construct, say) is still syntax.
+    for match in _SPECIAL_MARKER_RE.finditer(normal):
+        if not _covered(match.start(), match.end(), removed):
+            removed.append(match.span())
+
+    if not removed:
+        return clean_assistant_text(text), []
+
+    # Remove the matched spans from the original text, keeping surrounding prose.
     remaining = []
     cursor = 0
-    for start, end in sorted(set(spans)):
+    for start, end in sorted(set(removed)):
         if start < cursor:
             continue
         remaining.append(text[cursor:start])
         cursor = end
     remaining.append(text[cursor:])
     content = re.sub(r"\n{3,}", "\n\n", "".join(remaining)).strip()
-    return content, calls
+    return clean_assistant_text(content), calls
 
 
 # --------------------------------------------------------------------------- #
@@ -672,7 +906,7 @@ def _extract_json_value(text):
     except ValueError:
         pass
 
-    for match in _TOOL_BLOCK_RE.finditer(stripped):
+    for match in _ANY_FENCE_RE.finditer(stripped):
         body = match.group(1).strip()
         try:
             return json.loads(body)
@@ -701,8 +935,29 @@ def apply_response_format(text, response_format):
 # Prompt assembly
 # --------------------------------------------------------------------------- #
 
+def collect_attachments(messages):
+    '''Pull attachment descriptors out of a message list (no I/O).'''
+    from DeepSeekAPI.attachments import AttachmentError, normalize_part
+
+    found = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, (list, tuple)):
+            continue
+        for part in content:
+            if _is_attachment_part(part):
+                try:
+                    found.append(normalize_part(part))
+                except AttachmentError as exc:
+                    raise ApiError(str(exc), 400, param="messages.content") from exc
+    return found
+
+
 def build_prompt(messages, instructions=None, tools=None, tool_choice=None,
-                 response_format=None, transcript=True):
+                 response_format=None, transcript=True, context_text=None,
+                 max_chars=None):
     '''Render messages into one DeepSeek prompt plus collected attachments.
 
     `transcript=False` is used when a remote chat session is reused: only the
@@ -735,6 +990,8 @@ def build_prompt(messages, instructions=None, tools=None, tool_choice=None,
     format_block = format_output_instruction(response_format)
     if format_block:
         system_parts.append(format_block)
+    if isinstance(context_text, str) and context_text.strip():
+        system_parts.append(context_text.strip())
 
     selected = conversation
     if not transcript:
@@ -762,19 +1019,29 @@ def build_prompt(messages, instructions=None, tools=None, tool_choice=None,
             rendered.append(("User", text))
 
     if len(rendered) == 1 and rendered[0][0] == "User" and not system_parts:
-        prompt = rendered[0][1].strip()
+        blocks = [("turn", rendered[0][1].strip())]
     else:
-        blocks = list(system_parts)
+        blocks = [("system", block.strip()) for block in system_parts if block.strip()]
         for label, body in rendered:
             if not body.strip():
                 continue
             if label == "Tool":
-                blocks.append(body.strip())
+                blocks.append(("tool", body.strip()))
             else:
-                blocks.append(f"{label}:\n{body.strip()}")
-        prompt = "\n\n".join(block for block in blocks if block.strip())
+                blocks.append(("turn", f"{label}:\n{body.strip()}"))
 
-    return {"prompt": prompt, "attachments": attachments}
+    budget = int(max_chars or DEFAULT_MAX_PROMPT_CHARS)
+    blocks, truncated = _fit_blocks(blocks, budget)
+    prompt = "\n\n".join(text for _kind, text in blocks if text.strip())
+    if len(prompt) > budget:
+        prompt = _shrink(prompt, budget, "prompt")[0]
+
+    return {
+        "prompt": prompt,
+        "attachments": attachments,
+        "truncated": truncated,
+        "chars": len(prompt),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1156,6 +1423,12 @@ def parse_responses_request(data):
         "store": False,
         "previous_response_id": previous,
         "parallel_tool_calls": _optional_bool(data, "parallel_tool_calls", True),
+        "include": data.get("include") if isinstance(data.get("include"), list) else [],
+        "reasoning_summary": (
+            data["reasoning"].get("summary")
+            if isinstance(data.get("reasoning"), dict)
+            else None
+        ),
         "ignored": [
             key for key in ("truncation", "include", "background", "max_tool_calls",
                             "service_tier", "prompt", "conversation", "store")
@@ -1167,6 +1440,26 @@ def parse_responses_request(data):
 # --------------------------------------------------------------------------- #
 # Anthropic Messages parsing
 # --------------------------------------------------------------------------- #
+
+def _anthropic_block_text(value):
+    '''Flatten an Anthropic tool_result/image content value into text.'''
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for block in value:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                if block.get("type") in (None, "text"):
+                    parts.append(block.get("text") or "")
+                elif block.get("type") == "image":
+                    parts.append("[image omitted]")
+        return "".join(parts)
+    if isinstance(value, dict):
+        return _anthropic_block_text(value.get("content"))
+    return "" if value is None else str(value)
+
 
 def _anthropic_system_text(system):
     if isinstance(system, str):
@@ -1199,7 +1492,59 @@ def parse_anthropic_request(data):
         role = str(message.get("role") or "user").lower()
         _require(role in ("user", "assistant"), f"'messages[{index}].role' must be "
                  "user or assistant.", param=f"messages[{index}].role")
-        messages.append({"role": role, "content": message.get("content")})
+        content = message.get("content")
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": content})
+            continue
+
+        # Claude Code sends tool_use blocks in assistant turns and tool_result
+        # blocks in user turns; both must survive the trip to a text prompt.
+        text_parts = []
+        tool_calls = []
+        tool_results = []
+        for block in content:
+            if isinstance(block, str):
+                text_parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type in (None, "text"):
+                text_parts.append(block.get("text") or "")
+            elif block_type == "tool_use":
+                tool_calls.append(
+                    {
+                        "id": block.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name") or "",
+                            "arguments": json.dumps(
+                                block.get("input") or {}, ensure_ascii=False
+                            ),
+                        },
+                    }
+                )
+            elif block_type == "tool_result":
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": block.get("tool_use_id") or "",
+                        "content": _anthropic_block_text(block.get("content")),
+                    }
+                )
+            # thinking / redacted_thinking / server tool blocks add nothing the
+            # text interface can reuse.
+
+        text = "".join(text_parts)
+        if role == "assistant":
+            entry = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+            messages.append(entry)
+        else:
+            messages.extend(tool_results)
+            if text or not tool_results:
+                messages.append({"role": "user", "content": text})
 
     tools = []
     for tool in data.get("tools") or []:
@@ -1424,13 +1769,16 @@ def response_message_item(item_id, text):
     }
 
 
-def response_reasoning_item(item_id, text):
-    return {
+def response_reasoning_item(item_id, text, encrypted_content=None, summary=None):
+    item = {
         "id": item_id,
         "type": "reasoning",
-        "summary": [],
-        "content": [{"type": "reasoning_text", "text": text}],
+        "summary": [{"type": "summary_text", "text": summary}] if summary else [],
+        "content": [{"type": "reasoning_text", "text": text}] if text else [],
     }
+    if encrypted_content:
+        item["encrypted_content"] = encrypted_content
+    return item
 
 
 def response_function_call_item(item_id, call_id, name, arguments):
@@ -1503,7 +1851,13 @@ def anthropic_message(message_id, model, text=None, thought=None, tool_calls=Non
                       stop_reason="end_turn", usage=None):
     content = []
     if thought:
-        content.append({"type": "thinking", "thinking": thought, "signature": ""})
+        content.append(
+            {
+                "type": "thinking",
+                "thinking": thought,
+                "signature": thinking_signature(thought),
+            }
+        )
     if text:
         content.append({"type": "text", "text": text})
     for call in tool_calls or []:
@@ -1533,3 +1887,144 @@ def anthropic_message(message_id, model, text=None, thought=None, tool_calls=Non
             "output_tokens": (usage or {}).get("completion_tokens", 0),
         },
     }
+
+
+# --------------------------------------------------------------------------- #
+# Prompt budgeting
+# --------------------------------------------------------------------------- #
+
+def _shrink(text, limit, label="content"):
+    '''Keep the head and tail of an oversized block, marking what was cut.'''
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+    reserved = len(f"\n… [{label}: 0000000000 characters omitted] …\n")
+    if limit <= reserved + 20:
+        return text[:limit], True
+    room = limit - reserved
+    head = max(1, int(room * 0.65))
+    tail = max(0, room - head)
+    omitted = len(text) - head - tail
+    marker = f"\n… [{label}: {omitted} characters omitted] …\n"
+    return text[:head] + marker + (text[-tail:] if tail else ""), True
+
+
+def _fit_blocks(blocks, budget):
+    '''Bound the prompt below DeepSeek's single-input character cap.
+
+    Long tool output is shortened first, then the middle of the conversation is
+    replaced by a marker while the system prompt, the first turn and the newest
+    turns are kept. This is what keeps an agent loop alive instead of getting
+    "内容超长，请删减后再试" back as an answer.
+    '''
+    budget = max(2000, int(budget))
+    turn_limit = max(DEFAULT_MAX_TOOL_RESULT_CHARS, budget // 2)
+    fitted = []
+    truncated = False
+    for kind, text in blocks:
+        limit = DEFAULT_MAX_TOOL_RESULT_CHARS if kind == "tool" else turn_limit
+        label = "tool output" if kind == "tool" else "message"
+        shrunk, was_cut = _shrink(text, limit, label)
+        fitted.append((kind, shrunk))
+        truncated = truncated or was_cut
+
+    def size(items):
+        return sum(len(text) + 2 for _kind, text in items)
+
+    if size(fitted) <= budget:
+        return fitted, truncated
+
+    system = [item for item in fitted if item[0] == "system"]
+    turns = [item for item in fitted if item[0] != "system"]
+    if not turns:
+        return [("system", _shrink("\n\n".join(t for _k, t in system), budget, "prompt")[0])], True
+
+    keep_first = turns[:1]
+    used = size(system + keep_first) + len(COMPACT_MARKER) + 2
+    tail = []
+    for block in reversed(turns[1:]):
+        cost = len(block[1]) + 2
+        if used + cost > budget:
+            break
+        tail.insert(0, block)
+        used += cost
+    if not tail and turns[1:]:
+        # Nothing fits whole: keep the newest turn, shortened to the remainder.
+        newest = turns[-1]
+        room = max(500, budget - used)
+        shrunk, _cut = _shrink(newest[1], room, "message")
+        tail = [(newest[0], shrunk)]
+    compacted = system + keep_first + [("turn", COMPACT_MARKER)] + tail
+    if size(compacted) > budget:
+        return [("system", _shrink("\n\n".join(t for _k, t in compacted), budget, "prompt")[0])], True
+    return compacted, True
+
+
+# --------------------------------------------------------------------------- #
+# Upstream soft errors, reasoning signatures, stop sequences
+# --------------------------------------------------------------------------- #
+
+def detect_upstream_error(text):
+    '''Classify a short DeepSeek answer that is really an error notice.'''
+    if not isinstance(text, str):
+        return None
+    sample = text.strip()
+    if not sample or len(sample) > 400:
+        return None
+    lowered = sample.lower()
+    for kind, markers in _UPSTREAM_ERRORS:
+        for marker in markers:
+            if marker.lower() in lowered:
+                return kind
+    return None
+
+
+def thinking_signature(text):
+    '''Opaque, non-empty signature for an Anthropic thinking block.'''
+    digest = hashlib.sha256((text or "").encode("utf-8")).digest()
+    return base64.b64encode(b"deepseek-web:" + digest[:24]).decode("ascii")
+
+
+def encrypted_reasoning(text, limit=12000):
+    '''Opaque encrypted_content for a Responses reasoning item.'''
+    if not text:
+        return None
+    payload = (text or "")[:limit].encode("utf-8")
+    return base64.b64encode(gzip.compress(payload, 6)).decode("ascii")
+
+
+class StopFilter:
+    '''Hold back enough text that a stop sequence can never leak through.'''
+
+    def __init__(self, stops):
+        self.stops = [stop for stop in (stops or []) if isinstance(stop, str) and stop]
+        self.hold = max((len(stop) for stop in self.stops), default=0)
+        self.buffer = ""
+        self.hit = False
+
+    def feed(self, text):
+        if self.hit or not text:
+            return ""
+        if not self.stops:
+            return text
+        self.buffer += text
+        cut = -1
+        for stop in self.stops:
+            index = self.buffer.find(stop)
+            if index != -1 and (cut == -1 or index < cut):
+                cut = index
+        if cut != -1:
+            out = self.buffer[:cut]
+            self.buffer = ""
+            self.hit = True
+            return out
+        if len(self.buffer) > self.hold:
+            out = self.buffer[:-self.hold]
+            self.buffer = self.buffer[-self.hold:]
+            return out
+        return ""
+
+    def flush(self):
+        if self.hit:
+            return ""
+        out, self.buffer = self.buffer, ""
+        return out

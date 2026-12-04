@@ -224,6 +224,13 @@ Responses return a `response` object with `output` items (`reasoning`, `message`
 `response.output_text.delta`, `.done` events, and a final `response.completed`
 carrying the full object. There is no `data: [DONE]`, matching the Responses API.
 
+Reasoning items carry the DeepSeek thought as `reasoning_text`; with
+`"reasoning": {"summary": "auto"}` they also stream as
+`response.reasoning_summary_text.delta` (what Codex renders), and with
+`"include": ["reasoning.encrypted_content"]` the item carries an opaque
+`encrypted_content` so stateless clients can replay it. Anthropic `thinking` blocks
+get a non-empty `signature` plus a `signature_delta`, as the Messages API expects.
+
 ### Tool calling
 
 The web interface has no native function calling, so tools are **prompt-emulated**:
@@ -240,12 +247,33 @@ The web interface has no native function calling, so tools are **prompt-emulated
 
 Accepted answer shapes are the fenced `tool_call` block (preferred), `<tool_call>…</tool_call>`,
 a `{"tool_call": …}` / `{"tool_calls": …}` envelope, and `TOOL_CALL: name` + `arguments: {…}`.
-Bare `{"name": …, "arguments": …}` objects in prose are never executed, and calls to
-tools that were not declared are dropped. Several calls may be returned in one turn.
+The model also emits its own pretraining dialect instead of the requested format: the DSML
+envelope (`<｜｜DSML｜｜tool_calls>`, `<｜｜DSML｜｜invoke name="…">`, `<｜｜DSML｜｜parameter name="…">`)
+and the legacy special-token run (`tool_calls_begin … tool_sep …`). Both are parsed, removed
+from the visible answer, and returned as ordinary tool calls, so a coding agent never sees
+the markers as text. Bare `{"name": …, "arguments": …}` objects in prose are never executed,
+and calls to tools that were not declared are dropped. Several calls may be returned in one
+turn.
 
 When tools are declared, streaming is buffered until the answer is complete so tool calls
-can be emitted atomically; text-only requests stream live. A model that ignores the
-format returns plain text with `finish_reason: "stop"` — callers should handle that.
+can be emitted atomically; reasoning is still streamed live so long turns do not look
+stalled. A model that ignores the format returns plain text with `finish_reason: "stop"` —
+callers should handle that.
+
+### Long agent turns
+
+The web chat caps one input at roughly 40,000 characters and reports an oversized prompt
+as ordinary content (`内容超长，请删减后再试`). The gateway never forwards that notice as an
+answer:
+
+- every prompt is budgeted (`DEEPSEEK_MAX_PROMPT_CHARS`, default `40000`);
+- each tool result is shortened (`DEEPSEEK_MAX_TOOL_RESULT_CHARS`, default `16000`);
+- when the budget is still exceeded, the middle of the conversation is replaced by
+  `[Earlier context compacted by deepseek-web-gateway]`, keeping the system prompt, the
+  first turn and the newest turns;
+- if DeepSeek still refuses, the request is retried once on a fresh chat session with a
+  harder compaction (40% of the budget), then fails with `code: "context_length_exceeded"`.
+  A full remote session (`消息数量达到上限`) uses the same fresh-session retry.
 
 ### Attachments
 
@@ -449,6 +477,9 @@ resolve_model_config("deepseek-flash-think")   # -> ("default", True, None)
 | `PROXY_API_KEY` | – | Require `Authorization: Bearer <key>` (or `x-api-key`) |
 | `REQUIRE_CLIENT_CREDENTIALS` | `0` | Refuse the deployment-wide fallback |
 | `CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` |
+| `DEEPSEEK_MAX_PROMPT_CHARS` | `40000` | Character budget for one web prompt |
+| `DEEPSEEK_MAX_TOOL_RESULT_CHARS` | `16000` | Per-tool-result cap inside a prompt |
+| `DEEPSEEK_BASE_URL` | `https://chat.deepseek.com` | Override the web API origin |
 | `DEEPSEEK_MAX_SESSIONS` | `32` | Cached DeepSeek conversations |
 | `DEEPSEEK_MAX_FILES` | `256` | Uploaded-file records kept in memory |
 | `DEEPSEEK_MAX_STORED_RESPONSES` | `256` | Responses kept for `previous_response_id` |
