@@ -360,8 +360,15 @@ def resolve_attachments(entries, chat):
     return ref_ids, "\n\n".join(inline)
 
 
-def prepare_prompt(options, chat):
-    transcript = options.get("session_key") is None
+def prepare_prompt(options, chat, max_chars=None, fresh=False):
+    '''Render one DeepSeek prompt, budgeted below the web input cap.
+
+    `fresh=True` ignores the remote chat session and sends the full transcript,
+    which is what the recovery path uses after the session itself is full.
+    '''
+    transcript = fresh or options.get("session_key") is None
+    entries = oc.collect_attachments(options["messages"])
+    ref_ids, inline_text = resolve_attachments(entries, chat)
     built = oc.build_prompt(
         options["messages"],
         instructions=options.get("instructions"),
@@ -369,11 +376,10 @@ def prepare_prompt(options, chat):
         tool_choice=options["tool_choice"],
         response_format=options["response_format"],
         transcript=transcript,
+        context_text=inline_text or None,
+        max_chars=max_chars or oc.DEFAULT_MAX_PROMPT_CHARS,
     )
-    ref_ids, inline_text = resolve_attachments(built["attachments"], chat)
     prompt = built["prompt"]
-    if inline_text:
-        prompt = (prompt + "\n\n" + inline_text).strip()
 
     max_tokens = options.get("max_tokens")
     if max_tokens:
@@ -387,6 +393,42 @@ def prepare_prompt(options, chat):
             "No prompt content found in the request.", 400, param="messages"
         )
     return prompt, ref_ids
+
+
+def upstream_api_error(message):
+    '''Map a DeepSeek soft error (HTTP 200 with an error notice) to an ApiError.'''
+    kind = oc.detect_upstream_error(message)
+    if kind == "auth":
+        return oc.ApiError(
+            "DeepSeek rejected the credentials (the web token expired or was "
+            "signed out). Refresh DS_SESSION_ID / AUTHORIZATION_TOKEN or send "
+            "'Authorization: Bearer <ds_session_id>:<token>'.",
+            401, type="authentication_error", code="invalid_credentials",
+        )
+    if kind == "context_length":
+        error = oc.ApiError(
+            "The prompt is larger than DeepSeek's web input limit "
+            f"(~{oc.DEFAULT_MAX_PROMPT_CHARS} characters). The gateway compacted "
+            "the conversation as far as it can; send less history or a larger "
+            "DEEPSEEK_MAX_PROMPT_CHARS.",
+            400, param="messages", code="context_length_exceeded",
+        )
+        error.context_overflow = True
+        return error
+    if kind == "conversation_limit":
+        error = oc.ApiError(
+            "This DeepSeek chat has reached its message limit.",
+            400, param="messages", code="conversation_too_long",
+        )
+        error.context_overflow = True
+        error.reset_session = True
+        return error
+    if kind == "rate_limit":
+        return oc.ApiError(
+            str(message)[:300], 429,
+            type="rate_limit_error", code="rate_limit_exceeded",
+        )
+    return None
 
 
 def call_deepseek(chat, prompt, flags, ref_ids, on_event=None):
@@ -408,13 +450,40 @@ def call_deepseek(chat, prompt, flags, ref_ids, on_event=None):
                 "DeepSeek rejected the credentials.", 401,
                 type="authentication_error", code="invalid_credentials",
             )
+        detected = upstream_api_error(message)
+        if detected is not None:
+            raise detected
         if status == 429:
             raise oc.ApiError(
                 "DeepSeek rate limit reached.", 429,
                 type="rate_limit_error", code="rate_limit_exceeded",
             )
         raise oc.ApiError(message, 502, type="upstream_error", code="upstream_failure")
-    return result.get("content") or {}
+
+    content = result.get("content") or {}
+    detected = upstream_api_error(content.get("response"))
+    if detected is not None:
+        raise detected
+    return content
+
+
+def complete_once(options, chat, flags):
+    '''Run one non-streaming completion, retrying once after a context overflow.
+
+    A fresh DeepSeek chat plus a harder compaction is enough for an agent loop
+    to keep going instead of dying on "内容超长，请删减后再试".
+    '''
+    prompt, ref_ids = prepare_prompt(options, chat)
+    try:
+        return call_deepseek(chat, prompt, flags, ref_ids), prompt
+    except oc.ApiError as exc:
+        if not getattr(exc, "context_overflow", False):
+            raise
+        chat.reset_session()
+        prompt, ref_ids = prepare_prompt(
+            options, chat, max_chars=int(oc.DEFAULT_MAX_PROMPT_CHARS * 0.4), fresh=True
+        )
+        return call_deepseek(chat, prompt, flags, ref_ids), prompt
 
 
 def finalize(content, prompt, tool_names, response_format):
@@ -425,7 +494,7 @@ def finalize(content, prompt, tool_names, response_format):
     if tool_names:
         text, calls = oc.extract_tool_calls(raw_text, tool_names)
     else:
-        text, calls = raw_text, []
+        text, calls = oc.clean_assistant_text(raw_text), []
 
     text = oc.apply_response_format(text, response_format)
     usage = oc.build_usage(prompt, text, thought, content.get("token_usage"))
@@ -468,18 +537,51 @@ def sse_headers():
     }
 
 
-def start_worker(chat, prompt, flags, ref_ids):
+def start_worker(chat, prompt, flags, ref_ids, rebuild=None):
+    '''Run the upstream call on a thread and stream events through a queue.
+
+    When the prompt is rejected as too long before any content was produced,
+    `rebuild()` supplies a fresh remote chat and a more compacted prompt and the
+    call is retried once, so the client never sees that soft error.
+    '''
     events = queue.Queue()
 
     def worker():
+        current_chat, current_prompt, current_refs = chat, prompt, ref_ids
+        emitted = [False]
+
+        def emit(kind, payload):
+            if kind in ("think", "response", "search"):
+                emitted[0] = True
+            events.put((kind, payload))
+
         try:
-            content = call_deepseek(
-                chat, prompt, flags, ref_ids,
-                on_event=lambda kind, payload: events.put((kind, payload)),
-            )
-            events.put(("__result__", content))
-        except oc.ApiError as exc:
-            events.put(("__api_error__", exc))
+            for attempt in (0, 1):
+                try:
+                    content = call_deepseek(
+                        current_chat, current_prompt, flags, current_refs, on_event=emit
+                    )
+                    if isinstance(content, dict):
+                        # The retry may have used a compacted prompt; usage must
+                        # describe the prompt that actually produced this answer.
+                        content["prompt_used"] = current_prompt
+                    events.put(("__result__", content))
+                    break
+                except oc.ApiError as exc:
+                    retryable = (
+                        getattr(exc, "context_overflow", False)
+                        and attempt == 0
+                        and not emitted[0]
+                        and rebuild is not None
+                    )
+                    if not retryable:
+                        events.put(("__api_error__", exc))
+                        break
+                    try:
+                        current_chat, current_prompt, current_refs = rebuild()
+                    except oc.ApiError as rebuild_error:
+                        events.put(("__api_error__", rebuild_error))
+                        break
         except Exception as exc:  # noqa: BLE001 - must reach the HTTP client
             events.put(("__error__", str(exc)))
         finally:
@@ -493,6 +595,15 @@ def start_worker(chat, prompt, flags, ref_ids):
 # Chat Completions
 # --------------------------------------------------------------------------- #
 
+def _rebuild(chat, options):
+    '''Fresh remote chat + harder compaction, used after a context overflow.'''
+    chat.reset_session()
+    prompt, ref_ids = prepare_prompt(
+        options, chat, max_chars=int(oc.DEFAULT_MAX_PROMPT_CHARS * 0.4), fresh=True
+    )
+    return chat, prompt, ref_ids
+
+
 def _chat_stream(options, chat, prompt, ref_ids, flags):
     completion_id = oc.new_id("chatcmpl")
     created = oc.now()
@@ -502,7 +613,9 @@ def _chat_stream(options, chat, prompt, ref_ids, flags):
     include_usage = options.get("include_usage", False)
     stops = options.get("stop") or []
 
-    events = start_worker(chat, prompt, flags, ref_ids)
+    events = start_worker(
+        chat, prompt, flags, ref_ids, rebuild=lambda: _rebuild(chat, options)
+    )
 
     def generate():
         yield sse(oc.chat_chunk(completion_id, model, created,
@@ -511,6 +624,7 @@ def _chat_stream(options, chat, prompt, ref_ids, flags):
         think_parts = []
         content = None
         error = None
+        stop_filter = oc.StopFilter(stops) if stops and not buffered else None
 
         while True:
             kind, payload = events.get()
@@ -527,13 +641,21 @@ def _chat_stream(options, chat, prompt, ref_ids, flags):
                 content = payload
                 continue
             if kind == "think":
+                # Reasoning is always streamed: it is never part of a tool call
+                # and keeps long agent turns from looking stalled.
                 think_parts.append(payload)
-                if not buffered:
-                    yield sse(oc.chat_chunk(completion_id, model, created,
-                                            {"reasoning_content": payload}))
+                yield sse(oc.chat_chunk(completion_id, model, created,
+                                        {"reasoning_content": payload}))
             elif kind == "response":
                 text_parts.append(payload)
-                if not buffered:
+                if stop_filter is not None:
+                    piece = stop_filter.feed(payload)
+                    if piece:
+                        yield sse(oc.chat_chunk(completion_id, model, created,
+                                                {"content": piece}))
+                    if stop_filter.hit:
+                        break
+                elif not buffered:
                     yield sse(oc.chat_chunk(completion_id, model, created,
                                             {"content": payload}))
             else:
@@ -544,21 +666,25 @@ def _chat_stream(options, chat, prompt, ref_ids, flags):
             yield sse("[DONE]")
             return
 
+        if stop_filter is not None:
+            piece = stop_filter.flush()
+            if piece:
+                yield sse(oc.chat_chunk(completion_id, model, created,
+                                        {"content": piece}))
+
         content = content or {}
+        prompt = content.get("prompt_used") or prompt
         raw_text = content.get("response") or "".join(text_parts)
         thought = content.get("thought") or "".join(think_parts)
         if tool_names:
             text, calls = oc.extract_tool_calls(raw_text, tool_names)
         else:
-            text, calls = raw_text, []
+            text, calls = oc.clean_assistant_text(raw_text), []
         text = apply_stop(oc.apply_response_format(text, options["response_format"]), stops)
 
         usage = oc.build_usage(prompt, text, thought, content.get("token_usage"))
 
         if buffered:
-            for thought_chunk in chunk_text(thought):
-                yield sse(oc.chat_chunk(completion_id, model, created,
-                                        {"reasoning_content": thought_chunk}))
             for text_chunk in chunk_text(text):
                 yield sse(oc.chat_chunk(completion_id, model, created,
                                         {"content": text_chunk}))
@@ -593,7 +719,7 @@ def chat_completions():
     if options["stream"]:
         return _chat_stream(options, chat, prompt, ref_ids, flags)
 
-    content = call_deepseek(chat, prompt, flags, ref_ids)
+    content, prompt = complete_once(options, chat, flags)
     text, thought, calls, usage, finish_reason = finalize(
         content, prompt, [tool["name"] for tool in options["tools"]],
         options["response_format"],
@@ -636,10 +762,21 @@ def _responses_base(options, response_id, created_at, status, output=None, usage
     )
 
 
-def _responses_output(text, thought, calls):
+def _responses_output(text, thought, calls, options=None):
+    options = options or {}
+    include_encrypted = "reasoning.encrypted_content" in (options.get("include") or [])
+    summary = thought if options.get("reasoning_summary") else None
     output = []
     if thought:
-        output.append(oc.response_reasoning_item(oc.new_id("rs"), thought))
+        output.append(
+            oc.response_reasoning_item(
+                oc.new_id("rs"), thought,
+                encrypted_content=(
+                    oc.encrypted_reasoning(thought) if include_encrypted else None
+                ),
+                summary=summary,
+            )
+        )
     if text:
         output.append(oc.response_message_item(oc.new_id("msg"), text))
     for call in calls:
@@ -657,8 +794,12 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
     created_at = oc.now()
     tool_names = [tool["name"] for tool in options["tools"]]
     buffered = bool(tool_names)
+    summary_mode = bool(options.get("reasoning_summary"))
+    include_encrypted = "reasoning.encrypted_content" in (options.get("include") or [])
 
-    events = start_worker(chat, prompt, flags, ref_ids)
+    events = start_worker(
+        chat, prompt, flags, ref_ids, rebuild=lambda: _rebuild(chat, options)
+    )
     thought_item_id = oc.new_id("rs")
     message_item_id = oc.new_id("msg")
 
@@ -685,6 +826,7 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
         message_index = None
         reasoning_open = False
         message_open = False
+        summary_part_open = False
 
         while True:
             kind, payload = events.get()
@@ -703,8 +845,6 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
 
             if kind == "think":
                 think_parts.append(payload)
-                if buffered:
-                    continue
                 if not reasoning_open:
                     reasoning_open = True
                     reasoning_index = next_index
@@ -715,11 +855,26 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
                         item={"id": thought_item_id, "type": "reasoning",
                               "summary": [], "content": []},
                     )
-                yield emit(
-                    "response.reasoning_text.delta",
-                    item_id=thought_item_id, output_index=reasoning_index,
-                    content_index=0, delta=payload,
-                )
+                if summary_mode:
+                    if not summary_part_open:
+                        summary_part_open = True
+                        yield emit(
+                            "response.reasoning_summary_part.added",
+                            item_id=thought_item_id, output_index=reasoning_index,
+                            summary_index=0,
+                            part={"type": "summary_text", "text": ""},
+                        )
+                    yield emit(
+                        "response.reasoning_summary_text.delta",
+                        item_id=thought_item_id, output_index=reasoning_index,
+                        summary_index=0, delta=payload,
+                    )
+                else:
+                    yield emit(
+                        "response.reasoning_text.delta",
+                        item_id=thought_item_id, output_index=reasoning_index,
+                        content_index=0, delta=payload,
+                    )
             elif kind == "response":
                 text_parts.append(payload)
                 if buffered:
@@ -755,71 +910,80 @@ def _responses_stream(options, chat, prompt, ref_ids, flags):
             return
 
         content = content or {}
+        prompt = content.get("prompt_used") or prompt
         raw_text = content.get("response") or "".join(text_parts)
         thought = content.get("thought") or "".join(think_parts)
         if tool_names:
             text, calls = oc.extract_tool_calls(raw_text, tool_names)
         else:
-            text, calls = raw_text, []
+            text, calls = oc.clean_assistant_text(raw_text), []
         text = oc.apply_response_format(text, options["response_format"])
         usage = oc.build_usage(prompt, text, thought, content.get("token_usage"))
 
-        if not buffered:
-            if reasoning_open:
+        if reasoning_open:
+            if summary_mode:
+                if summary_part_open:
+                    yield emit(
+                        "response.reasoning_summary_text.done",
+                        item_id=thought_item_id, output_index=reasoning_index,
+                        summary_index=0, text=thought,
+                    )
+                    yield emit(
+                        "response.reasoning_summary_part.done",
+                        item_id=thought_item_id, output_index=reasoning_index,
+                        summary_index=0,
+                        part={"type": "summary_text", "text": thought},
+                    )
+            else:
                 yield emit("response.reasoning_text.done",
                            item_id=thought_item_id, output_index=reasoning_index,
                            content_index=0, text=thought)
-                item = oc.response_reasoning_item(thought_item_id, thought)
-                output.append((reasoning_index, item))
-                yield emit("response.output_item.done",
-                           output_index=reasoning_index, item=item)
-            if message_open:
-                yield emit("response.output_text.done",
-                           item_id=message_item_id, output_index=message_index,
-                           content_index=0, text=text)
-                part = {"type": "output_text", "text": text,
-                        "annotations": [], "logprobs": []}
-                yield emit("response.content_part.done",
-                           item_id=message_item_id, output_index=message_index,
-                           content_index=0, part=part)
-                item = oc.response_message_item(message_item_id, text)
-                output.append((message_index, item))
-                yield emit("response.output_item.done",
-                           output_index=message_index, item=item)
-        else:
-            if thought:
-                index = next_index
-                next_index += 1
-                item = oc.response_reasoning_item(thought_item_id, thought)
-                yield emit("response.output_item.added", output_index=index, item=item)
-                yield emit("response.reasoning_text.delta", item_id=thought_item_id,
-                           output_index=index, content_index=0, delta=thought)
-                yield emit("response.reasoning_text.done", item_id=thought_item_id,
-                           output_index=index, content_index=0, text=thought)
-                yield emit("response.output_item.done", output_index=index, item=item)
-                output.append((index, item))
-            if text:
-                index = next_index
-                next_index += 1
-                yield emit("response.output_item.added", output_index=index,
-                           item={"id": message_item_id, "type": "message",
-                                 "status": "in_progress", "role": "assistant",
-                                 "content": []})
-                yield emit("response.content_part.added", item_id=message_item_id,
-                           output_index=index, content_index=0,
-                           part={"type": "output_text", "text": "", "annotations": []})
-                for piece in chunk_text(text):
-                    yield emit("response.output_text.delta", item_id=message_item_id,
-                               output_index=index, content_index=0, delta=piece)
-                yield emit("response.output_text.done", item_id=message_item_id,
-                           output_index=index, content_index=0, text=text)
-                part = {"type": "output_text", "text": text,
-                        "annotations": [], "logprobs": []}
-                yield emit("response.content_part.done", item_id=message_item_id,
-                           output_index=index, content_index=0, part=part)
-                item = oc.response_message_item(message_item_id, text)
-                output.append((index, item))
-                yield emit("response.output_item.done", output_index=index, item=item)
+            item = oc.response_reasoning_item(
+                thought_item_id, thought,
+                encrypted_content=(
+                    oc.encrypted_reasoning(thought) if include_encrypted else None
+                ),
+                summary=thought if summary_mode else None,
+            )
+            output.append((reasoning_index, item))
+            yield emit("response.output_item.done",
+                       output_index=reasoning_index, item=item)
+
+        if message_open:
+            yield emit("response.output_text.done",
+                       item_id=message_item_id, output_index=message_index,
+                       content_index=0, text=text)
+            part = {"type": "output_text", "text": text,
+                    "annotations": [], "logprobs": []}
+            yield emit("response.content_part.done",
+                       item_id=message_item_id, output_index=message_index,
+                       content_index=0, part=part)
+            item = oc.response_message_item(message_item_id, text)
+            output.append((message_index, item))
+            yield emit("response.output_item.done",
+                       output_index=message_index, item=item)
+        elif text:
+            index = next_index
+            next_index += 1
+            yield emit("response.output_item.added", output_index=index,
+                       item={"id": message_item_id, "type": "message",
+                             "status": "in_progress", "role": "assistant",
+                             "content": []})
+            yield emit("response.content_part.added", item_id=message_item_id,
+                       output_index=index, content_index=0,
+                       part={"type": "output_text", "text": "", "annotations": []})
+            for piece in chunk_text(text):
+                yield emit("response.output_text.delta", item_id=message_item_id,
+                           output_index=index, content_index=0, delta=piece)
+            yield emit("response.output_text.done", item_id=message_item_id,
+                       output_index=index, content_index=0, text=text)
+            part = {"type": "output_text", "text": text,
+                    "annotations": [], "logprobs": []}
+            yield emit("response.content_part.done", item_id=message_item_id,
+                       output_index=index, content_index=0, part=part)
+            item = oc.response_message_item(message_item_id, text)
+            output.append((index, item))
+            yield emit("response.output_item.done", output_index=index, item=item)
 
         for call in calls:
             index = next_index
@@ -884,13 +1048,13 @@ def responses_create():
     if options["stream"]:
         return _responses_stream(options, chat, prompt, ref_ids, flags)
 
-    content = call_deepseek(chat, prompt, flags, ref_ids)
+    content, prompt = complete_once(options, chat, flags)
     text, thought, calls, usage, _finish = finalize(
         content, prompt, [tool["name"] for tool in options["tools"]],
         options["response_format"],
     )
 
-    output = _responses_output(text, thought, calls)
+    output = _responses_output(text, thought, calls, options)
     created_at = oc.now()
     response_id = oc.new_id("resp")
     body = _responses_base(
@@ -956,18 +1120,22 @@ def anthropic_messages():
     message_id = oc.new_id("msg")
 
     if not options["stream"]:
-        content = call_deepseek(chat, prompt, flags, ref_ids)
+        content, prompt = complete_once(options, chat, flags)
         text, thought, calls, usage, _finish = finalize(
             content, prompt, tool_names, options["response_format"]
         )
+        text = apply_stop(text, options.get("stop") or [])
         return jsonify(oc.anthropic_message(
             message_id, options["model"], text=text, thought=thought,
             tool_calls=calls, stop_reason=_anthropic_stop_reason(calls),
             usage=usage,
         ))
 
-    events = start_worker(chat, prompt, flags, ref_ids)
+    events = start_worker(
+        chat, prompt, flags, ref_ids, rebuild=lambda: _rebuild(chat, options)
+    )
     buffered = bool(tool_names)
+    stops = options.get("stop") or []
 
     def generate():
         yield sse_event("message_start", {
@@ -986,6 +1154,8 @@ def anthropic_messages():
         next_index = 0
         text_index = None
         think_index = None
+        open_blocks = []
+        stop_filter = oc.StopFilter(stops) if stops and not buffered else None
 
         while True:
             kind, payload = events.get()
@@ -1001,11 +1171,10 @@ def anthropic_messages():
                 continue
             if kind == "think":
                 think_parts.append(payload)
-                if buffered:
-                    continue
                 if think_index is None:
                     think_index = next_index
                     next_index += 1
+                    open_blocks.append(think_index)
                     yield sse_event("content_block_start", {
                         "type": "content_block_start", "index": think_index,
                         "content_block": {"type": "thinking", "thinking": "", "signature": ""},
@@ -1018,34 +1187,62 @@ def anthropic_messages():
                 text_parts.append(payload)
                 if buffered:
                     continue
+                # Thinking must be sealed (signature_delta + content_block_stop)
+                # before the text block opens.
+                if think_index is not None and think_index in open_blocks:
+                    yield sse_event("content_block_delta", {
+                        "type": "content_block_delta", "index": think_index,
+                        "delta": {"type": "signature_delta",
+                                  "signature": oc.thinking_signature("".join(think_parts))},
+                    })
+                    yield sse_event("content_block_stop", {
+                        "type": "content_block_stop", "index": think_index})
+                    open_blocks.remove(think_index)
                 if text_index is None:
                     text_index = next_index
                     next_index += 1
+                    open_blocks.append(text_index)
                     yield sse_event("content_block_start", {
                         "type": "content_block_start", "index": text_index,
                         "content_block": {"type": "text", "text": ""},
                     })
-                yield sse_event("content_block_delta", {
-                    "type": "content_block_delta", "index": text_index,
-                    "delta": {"type": "text_delta", "text": payload},
-                })
+                piece = payload
+                if stop_filter is not None:
+                    piece = stop_filter.feed(payload)
+                if piece:
+                    yield sse_event("content_block_delta", {
+                        "type": "content_block_delta", "index": text_index,
+                        "delta": {"type": "text_delta", "text": piece},
+                    })
+                if stop_filter is not None and stop_filter.hit:
+                    break
 
         if error is not None:
             yield sse_event("error", {"type": "error", "error": {
                 "type": "api_error", "message": error.message}})
             return
 
+        if stop_filter is not None:
+            piece = stop_filter.flush()
+            if piece and text_index is not None:
+                yield sse_event("content_block_delta", {
+                    "type": "content_block_delta", "index": text_index,
+                    "delta": {"type": "text_delta", "text": piece},
+                })
+
         content = content or {}
+        prompt = content.get("prompt_used") or prompt
         raw_text = content.get("response") or "".join(text_parts)
         thought = content.get("thought") or "".join(think_parts)
         if tool_names:
             text, calls = oc.extract_tool_calls(raw_text, tool_names)
         else:
-            text, calls = raw_text, []
+            text, calls = oc.clean_assistant_text(raw_text), []
+        text = apply_stop(text, stops)
         usage = oc.build_usage(prompt, text, thought, content.get("token_usage"))
 
         if buffered:
-            if thought:
+            if thought and think_index is None:
                 think_index = next_index
                 next_index += 1
                 yield sse_event("content_block_start", {
@@ -1057,6 +1254,11 @@ def anthropic_messages():
                         "type": "content_block_delta", "index": think_index,
                         "delta": {"type": "thinking_delta", "thinking": piece},
                     })
+                yield sse_event("content_block_delta", {
+                    "type": "content_block_delta", "index": think_index,
+                    "delta": {"type": "signature_delta",
+                              "signature": oc.thinking_signature(thought)},
+                })
                 yield sse_event("content_block_stop", {
                     "type": "content_block_stop", "index": think_index})
             if text:
@@ -1071,11 +1273,21 @@ def anthropic_messages():
                         "type": "content_block_delta", "index": text_index,
                         "delta": {"type": "text_delta", "text": piece},
                     })
-
-        for index in (think_index, text_index):
-            if index is not None:
                 yield sse_event("content_block_stop", {
-                    "type": "content_block_stop", "index": index})
+                    "type": "content_block_stop", "index": text_index})
+
+        # Seal any block the streamed path left open (thinking without text, or
+        # a text block still streaming when a stop sequence fired).
+        for index in list(open_blocks):
+            if index == think_index and think_index is not None:
+                yield sse_event("content_block_delta", {
+                    "type": "content_block_delta", "index": index,
+                    "delta": {"type": "signature_delta",
+                              "signature": oc.thinking_signature("".join(think_parts))},
+                })
+            yield sse_event("content_block_stop", {
+                "type": "content_block_stop", "index": index})
+            open_blocks.remove(index)
 
         for call in calls:
             index = next_index
@@ -1101,7 +1313,10 @@ def anthropic_messages():
             "type": "message_delta",
             "delta": {"stop_reason": _anthropic_stop_reason(calls),
                       "stop_sequence": None},
-            "usage": {"output_tokens": usage["completion_tokens"]},
+            "usage": {
+                "input_tokens": usage["prompt_tokens"],
+                "output_tokens": usage["completion_tokens"],
+            },
         })
         yield sse_event("message_stop", {"type": "message_stop"})
 
@@ -1124,7 +1339,7 @@ def legacy_completions():
     echo = options["prompt"] if options.get("echo") else ""
 
     if not options["stream"]:
-        content = call_deepseek(chat, prompt, flags, ref_ids)
+        content, prompt = complete_once(options, chat, flags)
         text, thought, _calls, usage, finish_reason = finalize(
             content, prompt, [], options["response_format"]
         )
@@ -1134,7 +1349,9 @@ def legacy_completions():
             finish_reason, echo_text=echo,
         ))
 
-    events = start_worker(chat, prompt, flags, ref_ids)
+    events = start_worker(
+        chat, prompt, flags, ref_ids, rebuild=lambda: _rebuild(chat, options)
+    )
 
     def generate():
         text_parts = []
@@ -1167,6 +1384,7 @@ def legacy_completions():
             return
 
         content = content or {}
+        prompt = content.get("prompt_used") or prompt
         text = content.get("response") or "".join(text_parts)
         text = apply_stop(text, options.get("stop") or [])
         usage = oc.build_usage(prompt, text, content.get("thought"),
